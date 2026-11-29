@@ -355,6 +355,9 @@ type Storage interface {
 	ListJobsSince(ctx context.Context, since time.Time) ([]*domain.Job, error)
 	ListAgentRunsSince(ctx context.Context, since time.Time) ([]*domain.AgentRun, error)
 	PauseJob(ctx context.Context, id, by string, at time.Time) (bool, error)
+	PauseJobOnProblem(ctx context.Context, id, reason string, at time.Time) error
+	PauseJobOnLimit(ctx context.Context, id, reason string, at, resumeAt time.Time) error
+	JobsDueToResume(ctx context.Context, now time.Time) ([]string, error)
 	RequeueJob(ctx context.Context, id, by string, at time.Time) (bool, error)
 	RequeueRunningJobs(ctx context.Context, types []string, at time.Time) (int, error)
 
@@ -431,6 +434,8 @@ type Storage interface {
 	CreateModelProvider(ctx context.Context, p *domain.ModelProvider) error
 	UpdateModelProvider(ctx context.Context, p *domain.ModelProvider) error
 	ClearProviderAPIKey(ctx context.Context, id string, at time.Time) error
+	// What the model said about itself (docs/design/model-parameters.md).
+	SetProviderDescription(ctx context.Context, id string, d domain.ModelDescription) error
 	DeleteModelProvider(ctx context.Context, id string) error
 	GetModelProvider(ctx context.Context, id string) (*domain.ModelProvider, error)
 	ListModelProviders(ctx context.Context) ([]*domain.ModelProvider, error)
@@ -445,8 +450,12 @@ type Storage interface {
 	GetWorkflow(ctx context.Context, id string) (*domain.Workflow, error)
 	CreateWorkflow(ctx context.Context, w *domain.Workflow) error
 	SetWorkflowCoordination(ctx context.Context, id, coordinator string, lenses []string, at time.Time) error
+	SetLensProvider(ctx context.Context, workflowID, lens, providerID string) error
 	DeleteWorkflow(ctx context.Context, id string) error
 	SetStepProvider(ctx context.Context, workflowID string, ordinal int, providerID string, at time.Time) error
+	// The knobs a role sets on its model (docs/design/model-parameters.md).
+	SetStepParams(ctx context.Context, workflowID string, ordinal int, p domain.ModelParams, at time.Time) error
+	SetLensParams(ctx context.Context, workflowID, lens string, p domain.ModelParams) error
 
 	// What a run was actually asked for, kept with the job rather than
 	// reconstructed from a definition that may since have been edited.

@@ -23,7 +23,7 @@ import (
 )
 
 const providerColumns = `id, name, protocol, endpoint, model, api_key,
-	context_tokens, is_local, enabled, last_ok_at, last_error, created_at, updated_at, connector`
+	context_tokens, is_local, enabled, last_ok_at, last_error, created_at, updated_at, connector, described`
 
 // CreateModelProvider stores a connection. The caller encrypts api_key before
 // it arrives here: this layer must not be the place a plaintext key can slip
@@ -37,10 +37,10 @@ func (s *Store) CreateModelProvider(ctx context.Context, p *domain.ModelProvider
 	}
 	_, err := s.DB.ExecContext(ctx,
 		`INSERT INTO model_providers (`+providerColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Name, p.Protocol, p.Endpoint, p.Model, p.APIKey,
 		p.ContextTokens, boolInt(p.IsLocal), boolInt(p.Enabled),
-		nil, nil, p.CreatedAt, p.UpdatedAt, connectorOrAuto(p.Connector))
+		nil, nil, p.CreatedAt, p.UpdatedAt, connectorOrAuto(p.Connector), p.Described.JSON())
 	if err != nil {
 		return fmt.Errorf("create provider: %w", err)
 	}
@@ -69,6 +69,18 @@ func (s *Store) UpdateModelProvider(ctx context.Context, p *domain.ModelProvider
 
 	if _, err := s.DB.ExecContext(ctx, q, args...); err != nil {
 		return fmt.Errorf("update provider: %w", err)
+	}
+	return nil
+}
+
+// SetProviderDescription records what the model said about itself when
+// asked (docs/design/model-parameters.md). Separate from UpdateModelProvider
+// because it is not the user's to edit: a form round-trip must not be able
+// to overwrite a fact the model stated.
+func (s *Store) SetProviderDescription(ctx context.Context, id string, d domain.ModelDescription) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE model_providers SET described = ? WHERE id = ?`, d.JSON(), id)
+	if err != nil {
+		return fmt.Errorf("describe provider: %w", err)
 	}
 	return nil
 }
@@ -224,7 +236,7 @@ func (s *Store) providerForWorker(ctx context.Context, q string, args ...any) (*
 func prefixed() string {
 	return `p.id, p.name, p.protocol, p.endpoint, p.model, p.api_key,
 		p.context_tokens, p.is_local, p.enabled, p.last_ok_at, p.last_error,
-		p.created_at, p.updated_at, p.connector`
+		p.created_at, p.updated_at, p.connector, p.described`
 }
 
 func scanProvider(r rowScanner) (*domain.ModelProvider, error) {
@@ -232,12 +244,14 @@ func scanProvider(r rowScanner) (*domain.ModelProvider, error) {
 	var lastErr sql.NullString
 	var lastOK sql.NullTime
 	var isLocal, enabled int
+	var described string
 	if err := r.Scan(&p.ID, &p.Name, &p.Protocol, &p.Endpoint, &p.Model, &p.APIKey,
 		&p.ContextTokens, &isLocal, &enabled, &lastOK, &lastErr,
-		&p.CreatedAt, &p.UpdatedAt, &p.Connector); err != nil {
+		&p.CreatedAt, &p.UpdatedAt, &p.Connector, &described); err != nil {
 		return nil, err
 	}
 	p.IsLocal, p.Enabled = isLocal != 0, enabled != 0
+	p.Described = domain.ParseModelDescription(described)
 	p.LastError = lastErr.String
 	// The wire form carries only WHETHER a key exists. The key itself never
 	// leaves this process except to the provider it belongs to.

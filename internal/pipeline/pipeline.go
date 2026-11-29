@@ -37,12 +37,15 @@ type Command struct {
 	Source string `json:"source"` // "Jenkinsfile", ".github/workflows/ci.yml"
 	Dir    string `json:"dir,omitempty"`
 	Run    string `json:"run"`
+	// Setup marks a command that installs what the checks in its directory
+	// need (npm ci). It is run before them and is never a check itself.
+	Setup bool `json:"setup,omitempty"`
 }
 
 // Pipeline is what the repository says its pipeline runs.
 type Pipeline struct {
 	Files    []string  `json:"files"`    // the pipeline files found
-	Commands []Command `json:"commands"` // the recognised test and lint commands
+	Commands []Command `json:"commands"` // the recognised test and lint commands, and the setup before them
 }
 
 // recognised are the commands that test or lint and need nothing but the
@@ -55,6 +58,26 @@ var recognised = []string{
 	"cargo test", "cargo clippy",
 	"mvn test", "mvn verify", "./mvnw test", "./mvnw verify", "./gradlew test", "./gradlew check", "gradle test",
 	"bundle exec rspec", "bundle exec rubocop", "dotnet test",
+}
+
+// setup are the commands that install a directory's dependencies. A pipeline
+// runs them before its tests, and the tests cannot pass without them: a clean
+// copy of the code has no node_modules.
+var setup = []string{
+	"npm ci", "npm install", "yarn install", "pnpm install", "bun install",
+	"pip install -r", "pip3 install -r", "python -m pip install -r", "python3 -m pip install -r",
+	"poetry install", "uv sync", "bundle install", "composer install", "dotnet restore",
+}
+
+// Checks are the test and lint commands, without the setup they need.
+func (p Pipeline) Checks() []Command {
+	var out []Command
+	for _, c := range p.Commands {
+		if !c.Setup {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // Detect reads the pipeline files at the repository's root.
@@ -264,14 +287,23 @@ func commandsIn(l line) []Command {
 		if strings.ContainsAny(seg, "$`|<>;") {
 			continue
 		}
-		for _, r := range recognised {
-			if seg == r || strings.HasPrefix(seg, r+" ") {
-				out = append(out, Command{Dir: strings.TrimPrefix(dir, "./"), Run: seg})
-				break
-			}
+		if c, ok := match(seg, dir, recognised); ok {
+			out = append(out, c)
+		} else if c, ok := match(seg, dir, setup); ok {
+			c.Setup = true
+			out = append(out, c)
 		}
 	}
 	return out
+}
+
+func match(seg, dir string, known []string) (Command, bool) {
+	for _, r := range known {
+		if seg == r || strings.HasPrefix(seg, r+" ") {
+			return Command{Dir: strings.TrimPrefix(dir, "./"), Run: seg}, true
+		}
+	}
+	return Command{}, false
 }
 
 func unquote(s string) string {

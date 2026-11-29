@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"codedistill/internal/awssig"
+	"codedistill/internal/domain"
 )
 
 // Chat with tools: what CodeDistill's own agent loop runs on
@@ -98,6 +99,14 @@ var ErrNoToolCalling = fmt.Errorf("tool calling is not available for this provid
 
 // Chat sends one turn and returns the model's answer.
 func (c *Client) Chat(ctx context.Context, r ChatRequest) (*ChatResponse, error) {
+	if r.MaxTokens <= 0 {
+		// The role's own cap when it set one, else the loop's default.
+		if n, ok := c.knobNumber("max_tokens"); ok && n > 0 {
+			r.MaxTokens = int(n)
+		} else if n, ok := c.knobNumber("num_predict"); ok && n > 0 {
+			r.MaxTokens = int(n)
+		}
+	}
 	if r.MaxTokens <= 0 {
 		r.MaxTokens = chatMaxTokens
 	}
@@ -193,6 +202,30 @@ func (c *Client) chatAnthropic(ctx context.Context, r ChatRequest) (*ChatRespons
 		tools[n-1]["cache_control"] = map[string]string{"type": "ephemeral"}
 	}
 	body := map[string]any{"model": c.model, "max_tokens": r.MaxTokens, "messages": msgs}
+	for _, k := range []string{"temperature", "top_p", "top_k"} {
+		if v, ok := c.params[k]; ok {
+			body[k] = v
+		}
+	}
+	if on, ok := c.knobBool(domain.KnobThink); ok {
+		if on {
+			// Extended thinking: a budget, below the answer cap, and
+			// temperature fixed at 1 as the API requires.
+			budget := 4096.0
+			if b, ok := c.knobNumber("thinking_budget"); ok && b >= 1024 {
+				budget = b
+			}
+			if int(budget) >= r.MaxTokens {
+				r.MaxTokens = int(budget) + chatMaxTokens
+				body["max_tokens"] = r.MaxTokens
+			}
+			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": int(budget)}
+			delete(body, "temperature")
+			delete(body, "top_k")
+		} else {
+			body["thinking"] = map[string]any{"type": "disabled"}
+		}
+	}
 	if r.System != "" {
 		body["system"] = []map[string]any{{"type": "text", "text": r.System, "cache_control": map[string]string{"type": "ephemeral"}}}
 	}
@@ -287,6 +320,20 @@ func (c *Client) chatOpenAI(ctx context.Context, r ChatRequest, url string) (*Ch
 	// that copy its API do not all know max_completion_tokens, while every one
 	// of them defaults to the model's own limit, which is what an agent wants.
 	body := map[string]any{"model": c.model, "messages": msgs}
+	// Only what the role set: some servers refuse max_tokens, and a model's
+	// own defaults are better than ours.
+	for _, k := range []string{"temperature", "top_p", "max_tokens", "presence_penalty", "frequency_penalty", "seed"} {
+		if v, ok := c.params[k]; ok {
+			body[k] = v
+		}
+	}
+	if on, ok := c.knobBool(domain.KnobThink); ok {
+		if on {
+			body["reasoning_effort"] = "high"
+		} else {
+			body["reasoning_effort"] = "low"
+		}
+	}
 	if len(r.Tools) > 0 {
 		body["tools"] = openAITools(r.Tools)
 	}
@@ -375,7 +422,13 @@ func (c *Client) chatOllama(ctx context.Context, r ChatRequest) (*ChatResponse, 
 			msgs = append(msgs, map[string]any{"role": "user", "content": m.Text})
 		}
 	}
-	body := map[string]any{"model": c.model, "messages": msgs, "stream": false, "options": c.options()}
+	body := map[string]any{"model": c.model, "messages": msgs, "stream": false, "options": c.chatOptions()}
+	if on, ok := c.knobBool(domain.KnobThink); ok {
+		// A hybrid model (qwen3, deepseek-r1, gpt-oss) reasons before every
+		// answer unless told not to. Left out when the role has no opinion,
+		// so the model's own default stands.
+		body["think"] = on
+	}
 	if len(r.Tools) > 0 {
 		body["tools"] = openAITools(r.Tools)
 	}
@@ -447,7 +500,24 @@ func (c *Client) chatGemini(ctx context.Context, r ChatRequest) (*ChatResponse, 
 		}
 		contents = append(contents, map[string]any{"role": role, "parts": parts})
 	}
-	body := map[string]any{"contents": contents, "generationConfig": map[string]any{"maxOutputTokens": r.MaxTokens}}
+	gen := map[string]any{"maxOutputTokens": r.MaxTokens}
+	for k, wire := range map[string]string{"temperature": "temperature", "top_p": "topP", "top_k": "topK", "seed": "seed"} {
+		if v, ok := c.params[k]; ok {
+			gen[wire] = v
+		}
+	}
+	if on, ok := c.knobBool(domain.KnobThink); ok {
+		// Gemini thinks by budget: 0 is off; a role's budget, else the
+		// model's dynamic default (-1).
+		budget := -1.0
+		if !on {
+			budget = 0
+		} else if b, ok := c.knobNumber("thinking_budget"); ok {
+			budget = b
+		}
+		gen["thinkingConfig"] = map[string]any{"thinkingBudget": int(budget)}
+	}
+	body := map[string]any{"contents": contents, "generationConfig": gen}
 	if r.System != "" {
 		body["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": r.System}}}
 	}
@@ -545,7 +615,13 @@ func (c *Client) chatBedrock(ctx context.Context, r ChatRequest) (*ChatResponse,
 		}
 		msgs = append(msgs, map[string]any{"role": role, "content": content})
 	}
-	body := map[string]any{"messages": msgs, "inferenceConfig": map[string]any{"maxTokens": r.MaxTokens}}
+	inf := map[string]any{"maxTokens": r.MaxTokens}
+	for k, wire := range map[string]string{"temperature": "temperature", "top_p": "topP"} {
+		if v, ok := c.params[k]; ok {
+			inf[wire] = v
+		}
+	}
+	body := map[string]any{"messages": msgs, "inferenceConfig": inf}
 	if r.System != "" {
 		body["system"] = []map[string]any{{"text": r.System}}
 	}

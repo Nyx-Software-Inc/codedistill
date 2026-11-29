@@ -58,6 +58,14 @@ type Workflow struct {
 	// Security Exploiter, which reviews every change in every workflow.
 	Lenses []string `json:"lenses"`
 
+	// LensProviders is the model each challenger runs on, by lens, when it
+	// is not the challenger step's. The Security Exploiter's is under
+	// "security".
+	LensProviders map[string]string `json:"lens_providers"`
+	// LensParams are the knobs a challenger sets on its own model, by lens;
+	// only for a lens in LensProviders.
+	LensParams map[string]ModelParams `json:"lens_params"`
+
 	Enabled bool           `json:"enabled"`
 	Steps   []WorkflowStep `json:"steps"`
 
@@ -84,6 +92,10 @@ type WorkflowStep struct {
 	// worker binding, then to the model the app was started with — so an
 	// install with nothing configured still runs.
 	ProviderID string `json:"provider_id,omitempty"`
+
+	// Params are the knobs this step sets on its model: only what it sets;
+	// the rest is the model's own defaults (docs/design/model-parameters.md).
+	Params ModelParams `json:"params"`
 
 	// Resolved for display. Never a source of truth.
 	ProviderName  string `json:"provider_name,omitempty"`

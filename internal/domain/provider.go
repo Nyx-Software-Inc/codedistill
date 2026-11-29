@@ -113,6 +113,15 @@ type ModelProvider struct {
 	// ConnectorBuiltin or ConnectorClaudeCode (docs/design/agent-loop.md).
 	Connector string `json:"connector"`
 
+	// Described is what the model said about itself when asked: what it can
+	// do and how it runs by default (docs/design/model-parameters.md). Not a
+	// user's choice; the knobs a role sets live on the role's binding.
+	Described ModelDescription `json:"described"`
+	// Knobs are the settings a role on this model may set: the protocol's
+	// catalogue, filtered by what the model reported, with the model's own
+	// defaults filled in. Resolved for display; never stored.
+	Knobs []Knob `json:"knobs,omitempty"`
+
 	// IsLocal records whether data leaves the machine. Stored rather than
 	// inferred from the endpoint, because "localhost" is not a reliable
 	// signal — an SSH tunnel looks local and is not — and a user deserves a

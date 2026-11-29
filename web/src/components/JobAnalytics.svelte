@@ -106,6 +106,17 @@
   // ── Tokens ─────────────────────────────────────────────────────────────
   type Row = { key: string; name: string; sub?: string; total: number; title: string };
   const TOP = 6;
+  /** "Hemera · running · 12:36" — four runs of one scratchpad are four
+   *  rows, and each says which one it is. */
+  function jobSub(j: { project: string; status: string; started_at: string }): string {
+    const at = j.started_at ? new Date(j.started_at) : null;
+    const when = at && !Number.isNaN(at.getTime())
+      ? (Date.now() - at.getTime() < 86_400_000
+        ? at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : at.toLocaleDateString([], { month: 'short', day: 'numeric' }))
+      : '';
+    return [j.project, j.status, when].filter(Boolean).join(' · ');
+  }
   const rows = $derived.by((): Row[] => {
     if (!a) return [];
     const t = a.tokens;
@@ -114,7 +125,7 @@
     // A run that reported no numbers is not a run that used none: leave it out.
     const all: Row[] = (
       by === 'job'
-        ? t.by_job.map((j) => ({ key: j.job_id, name: j.label, sub: j.project, total: j.total, title: title(j) }))
+        ? t.by_job.map((j) => ({ key: j.job_id, name: j.label, sub: jobSub(j), total: j.total, title: title(j) }))
         : by === 'role'
           ? t.by_role.map((r) => ({ key: r.role + r.lens, name: r.role, sub: r.lens || undefined, total: r.total, title: title(r) }))
           : t.by_model.map((x) => ({ key: x.model, name: x.model, total: x.total, title: title(x) }))

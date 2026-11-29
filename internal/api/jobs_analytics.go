@@ -72,6 +72,10 @@ type tokensByJob struct {
 	Label   string `json:"label"`
 	Project string `json:"project"`
 	Type    string `json:"type"`
+	// Status and StartedAt tell four runs of the same scratchpad apart:
+	// "Analysis" four times over was read as four jobs.
+	Status    string    `json:"status"`
+	StartedAt time.Time `json:"started_at"`
 	tokenCounts
 }
 
@@ -180,6 +184,7 @@ func (s *Server) jobsAnalytics(w http.ResponseWriter, r *http.Request) {
 		}
 		if j != nil {
 			jt.Type, jt.Project = j.Type, projects[j.ProjectID]
+			jt.Status, jt.StartedAt = j.Status, j.StartedAt
 			jt.Label = j.ScopeLabel
 			if jt.Label == "" {
 				jt.Label = j.Type

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"codedistill/internal/domain"
+	"codedistill/internal/events"
 	"codedistill/internal/git"
 	"codedistill/internal/jobqueue"
 )
@@ -66,7 +67,36 @@ func (s *Server) StartJobQueue(ctx context.Context) {
 		s.queueStop = cancel
 		s.queueDone = make(chan struct{})
 		go func() { q.Run(ctx); close(s.queueDone) }()
+		go s.resumeAfterLimits(ctx)
 	})
+}
+
+// resumeAfterLimits puts jobs paused on a provider's usage limit back in line
+// once their time has come. It reads the time from the job, so a job paused
+// before a restart still resumes. A job the provider refuses again pauses
+// again, with the new time.
+func (s *Server) resumeAfterLimits(ctx context.Context) {
+	tick := time.NewTicker(20 * time.Second)
+	defer tick.Stop()
+	for {
+		now := time.Now().UTC()
+		ids, err := s.store.JobsDueToResume(ctx, now)
+		if err != nil && ctx.Err() == nil {
+			s.log.Warn("job queue: could not look for jobs due to resume", "err", err)
+		}
+		for _, id := range ids {
+			if ok, err := s.store.RequeueJob(ctx, id, "", now); err == nil && ok {
+				s.log.Info("job queue: the usage limit has reset, so the job is back in line", "job", id)
+				s.bus.Publish(events.ItemsChanged)
+				s.jobQueue().Kick()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // Close stops the job queue and the jobs it started, and waits for them. For

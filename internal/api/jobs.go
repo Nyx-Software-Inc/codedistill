@@ -21,6 +21,7 @@ import (
 
 	"codedistill/internal/domain"
 	"codedistill/internal/jobqueue"
+	"codedistill/internal/ollama"
 )
 
 // The jobs monitor: what is running, what it is running ON, and how far along.
@@ -352,6 +353,125 @@ func (s *Server) setCoordination(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// setLensProvider handles PUT /api/v1/workflows/{id}/lenses/{lens}/provider:
+// the model one challenger runs on. An empty provider_id puts it back on the
+// challenger step's model.
+func (s *Server) setLensProvider(w http.ResponseWriter, r *http.Request) {
+	lens := r.PathValue("lens")
+	if !validLens(lens) {
+		writeMsg(w, http.StatusBadRequest, "no such challenger: "+lens)
+		return
+	}
+	var req struct {
+		ProviderID string `json:"provider_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var prov *domain.ModelProvider
+	if req.ProviderID != "" {
+		p, err := s.store.GetModelProvider(r.Context(), req.ProviderID)
+		if err != nil || p == nil {
+			writeMsg(w, http.StatusBadRequest, "no such model")
+			return
+		}
+		prov = p
+	}
+	var before domain.ModelParams
+	if wf, err := s.store.GetWorkflow(r.Context(), r.PathValue("id")); err == nil && wf != nil {
+		before = wf.LensParams[lens]
+	}
+	if err := s.store.SetLensProvider(r.Context(), r.PathValue("id"), lens, req.ProviderID); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	dropped := []string{}
+	if prov != nil && len(before) > 0 {
+		// The knobs were set against the old model. Keep what the new one
+		// takes; say what it does not.
+		kept, gone := ollama.PruneParams(ollama.ParseProtocol(prov.Protocol), prov.Described, before)
+		if len(gone) > 0 {
+			_ = s.store.SetLensParams(r.Context(), r.PathValue("id"), lens, kept)
+			dropped = gone
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dropped": dropped})
+}
+
+// knobsOK checks a role's knobs against the model its binding points at:
+// every key a knob that model offers, of the right type, in range. "" when
+// fine; otherwise what is wrong, in the user's terms.
+func knobsOK(p *domain.ModelProvider, params domain.ModelParams) string {
+	if p == nil {
+		return "choose a model for it first: the settings are the model's"
+	}
+	return ollama.ValidateParams(ollama.ParseProtocol(p.Protocol), p.Described, params)
+}
+
+// setLensParams handles PUT /api/v1/workflows/{id}/lenses/{lens}/params: the
+// knobs a challenger sets on its own model. The lens must have a model of its
+// own; one without runs on the challenger step's model with that step's.
+func (s *Server) setLensParams(w http.ResponseWriter, r *http.Request) {
+	lens := r.PathValue("lens")
+	if !validLens(lens) {
+		writeMsg(w, http.StatusBadRequest, "no such challenger: "+lens)
+		return
+	}
+	var p domain.ModelParams
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var prov *domain.ModelProvider
+	if wf, err := s.store.GetWorkflow(r.Context(), r.PathValue("id")); err == nil && wf != nil {
+		if id := wf.LensProviders[lens]; id != "" {
+			prov, _ = s.store.GetModelProvider(r.Context(), id)
+		}
+	}
+	if msg := knobsOK(prov, p); msg != "" {
+		writeMsg(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := s.store.SetLensParams(r.Context(), r.PathValue("id"), lens, p); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// setStepParams handles PUT /api/v1/workflows/{id}/steps/{ordinal}/params:
+// the knobs a step sets on its model. An empty object clears them.
+func (s *Server) setStepParams(w http.ResponseWriter, r *http.Request) {
+	ordinal, err := strconv.Atoi(r.PathValue("ordinal"))
+	if err != nil {
+		writeMsg(w, http.StatusBadRequest, "ordinal must be a number")
+		return
+	}
+	var p domain.ModelParams
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var prov *domain.ModelProvider
+	if wf, err := s.store.GetWorkflow(r.Context(), r.PathValue("id")); err == nil && wf != nil {
+		for _, st := range wf.Steps {
+			if st.Ordinal == ordinal && st.ProviderID != "" {
+				prov, _ = s.store.GetModelProvider(r.Context(), st.ProviderID)
+			}
+		}
+	}
+	if msg := knobsOK(prov, p); msg != "" {
+		writeMsg(w, http.StatusBadRequest, msg)
+		return
+	}
+	if err := s.store.SetStepParams(r.Context(), r.PathValue("id"), ordinal, p, time.Now().UTC()); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) setStepProvider(w http.ResponseWriter, r *http.Request) {
 	ordinal, err := strconv.Atoi(r.PathValue("ordinal"))
 	if err != nil {
@@ -365,10 +485,28 @@ func (s *Server) setStepProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	var before domain.ModelParams
+	if wf, err := s.store.GetWorkflow(r.Context(), r.PathValue("id")); err == nil && wf != nil {
+		for _, st := range wf.Steps {
+			if st.Ordinal == ordinal {
+				before = st.Params
+			}
+		}
+	}
 	if err := s.store.SetStepProvider(r.Context(), r.PathValue("id"), ordinal,
 		req.ProviderID, time.Now().UTC()); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	dropped := []string{}
+	if req.ProviderID != "" && len(before) > 0 {
+		if p, err := s.store.GetModelProvider(r.Context(), req.ProviderID); err == nil && p != nil {
+			kept, gone := ollama.PruneParams(ollama.ParseProtocol(p.Protocol), p.Described, before)
+			if len(gone) > 0 {
+				_ = s.store.SetStepParams(r.Context(), r.PathValue("id"), ordinal, kept, time.Now().UTC())
+				dropped = gone
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dropped": dropped})
 }

@@ -31,7 +31,7 @@ func write(t *testing.T, dir, name, body string) {
 
 func runs(p Pipeline) string {
 	var s []string
-	for _, c := range p.Commands {
+	for _, c := range p.Checks() {
 		s = append(s, c.Dir+"|"+c.Run)
 	}
 	return strings.Join(s, "\n")
@@ -91,6 +91,15 @@ func TestDetect(t *testing.T) {
 		if strings.Contains(got, not) {
 			t.Errorf("kept %q, which is not a test or lint command:\n%s", not, got)
 		}
+	}
+	var setups []string
+	for _, c := range p.Commands {
+		if c.Setup {
+			setups = append(setups, c.Dir+"|"+c.Run)
+		}
+	}
+	if got := strings.Join(setups, "\n"); got != "web|npm ci\ntools|pip install -r requirements.txt" {
+		t.Errorf("setup commands = %q", got)
 	}
 	if len(p.Files) != 4 {
 		t.Errorf("files = %v", p.Files)

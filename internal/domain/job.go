@@ -133,6 +133,9 @@ type Job struct {
 	// queue (to make room for an Immediate job) or a restart. Empty once it
 	// runs again.
 	PausedBy string `json:"paused_by,omitempty"`
+	// ResumeAt is when a job paused on a provider's limit goes back in line
+	// on its own.
+	ResumeAt *time.Time `json:"resume_at,omitempty"`
 }
 
 // Who paused a job.
@@ -140,6 +143,8 @@ const (
 	PausedByPerson  = "person"  // stays paused until someone resumes it
 	PausedByQueue   = "queue"   // made room for an Immediate job; resumes on its own
 	PausedByRestart = "restart" // running when the server stopped; resumes on its own
+	PausedByProblem = "problem" // a role could not start; stays paused until someone resumes it
+	PausedByLimit   = "limit"   // a provider's usage limit; resumes on its own at ResumeAt
 )
 
 // Active reports whether the job is still doing work.

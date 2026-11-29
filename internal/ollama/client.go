@@ -24,6 +24,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"codedistill/internal/domain"
 )
 
 const (
@@ -90,7 +92,17 @@ type Client struct {
 	// returned by the API; half a credential in a plaintext column would sit
 	// outside that guarantee.
 	apiKey string
+	// params are the knobs a role set on this model, by key (knobs.go,
+	// docs/design/model-parameters.md). They apply to Chat, the agent loop's
+	// path; the JSON generation paths keep temperature 0 for repeatable
+	// classification. Empty: the model's own defaults.
+	params domain.ModelParams
 }
+
+// WithParams sets the knobs a role set on the model. Each chat adapter puts
+// them on its wire; a key the wire does not take is dropped there, never
+// sent blind.
+func WithParams(p domain.ModelParams) Option { return func(c *Client) { c.params = p } }
 
 type Option func(*Client)
 
@@ -136,6 +148,24 @@ func (c *Client) Model() string { return c.model }
 // callers whose prompts already fit.
 func (c *Client) options() map[string]interface{} {
 	o := map[string]interface{}{"temperature": 0.0}
+	if c.numCtx > 0 {
+		o["num_ctx"] = c.numCtx
+	}
+	return o
+}
+
+// chatOptions is the agent loop's option map: the role's knobs, by Ollama's
+// own names, under the context window — which is its own setting, checked
+// against what the step needs to read, and must not be undercut here. No
+// temperature unless the role set one: the model's own default stands.
+func (c *Client) chatOptions() map[string]interface{} {
+	o := map[string]interface{}{}
+	for k, v := range c.params {
+		if k == domain.KnobThink || k == "num_ctx" {
+			continue
+		}
+		o[k] = v
+	}
 	if c.numCtx > 0 {
 		o["num_ctx"] = c.numCtx
 	}

@@ -23,6 +23,7 @@ import (
 	"codedistill/internal/domain"
 	"codedistill/internal/id"
 	"codedistill/internal/modelprobe"
+	"codedistill/internal/ollama"
 	"codedistill/internal/secrets"
 )
 
@@ -83,7 +84,36 @@ func (s *Server) listProviders(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []*domain.ModelProvider{}
 	}
+	for _, p := range rows {
+		// The knobs a role on this model may set: the protocol's catalogue,
+		// filtered by what the model reported, with its own defaults.
+		p.Knobs = ollama.KnobsFor(ollama.ParseProtocol(p.Protocol), p.Described)
+	}
 	writeJSON(w, http.StatusOK, rows)
+}
+
+// describeProvider asks the model about itself and records the answer:
+// what it can do and how it runs by default (docs/design/model-parameters.md).
+// A model that will not say is not an error — the knobs it is offered are
+// then the protocol's, with nothing claimed about defaults. Bounded short:
+// this runs inside save, and a slow model server must not hold the form.
+func (s *Server) describeProvider(ctx context.Context, p *domain.ModelProvider) {
+	if p.Protocol == "anthropic" && p.Connector == domain.ConnectorClaudeCode {
+		return // Claude Code decides how its model runs
+	}
+	key, err := s.decryptKey(p.APIKey)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	d, err := modelprobe.Describe(ctx, nil, modelprobe.Target{Protocol: p.Protocol, Endpoint: p.Endpoint, Model: p.Model, APIKey: key})
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	p.Described = domain.ModelDescription{Capabilities: d.Capabilities, Defaults: d.Defaults, Source: d.Source, DescribedAt: &now}
+	_ = s.store.SetProviderDescription(ctx, p.ID, p.Described)
 }
 
 func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +149,8 @@ func (s *Server) createProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.describeProvider(r.Context(), p)
+	p.Knobs = ollama.KnobsFor(ollama.ParseProtocol(p.Protocol), p.Described)
 	p.APIKey, p.HasAPIKey = "", enc != ""
 	writeJSON(w, http.StatusCreated, p)
 }
@@ -153,6 +185,10 @@ func (s *Server) updateProvider(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpdateModelProvider(r.Context(), p); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	// Re-ask with the stored key: the form never has it.
+	if stored, err := s.store.GetModelProvider(r.Context(), p.ID); err == nil && stored != nil {
+		s.describeProvider(r.Context(), stored)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -207,6 +243,9 @@ func (s *Server) testProvider(w http.ResponseWriter, r *http.Request) {
 	detail := ""
 	if !res.OK() {
 		detail = res.Detail
+	}
+	if res.OK() {
+		s.describeProvider(r.Context(), p)
 	}
 	if err := s.store.RecordProviderHealth(r.Context(), p.ID, res.OK(), detail, res.CheckedAt); err != nil {
 		s.log.Warn("could not record provider health", "provider", p.ID, "err", err)

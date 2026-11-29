@@ -237,7 +237,7 @@ func TestStepProviderIsWhatActuallyGetsUsed(t *testing.T) {
 
 	// Setting one through the API must change which model actually runs.
 	doJSON(t, srv, "PUT", "/api/v1/workflows/decompose/steps/0/provider",
-		map[string]any{"provider_id": onStep.ID}, 204, nil)
+		map[string]any{"provider_id": onStep.ID}, 200, nil)
 
 	_, got, err = StepClient(ctx, store, domain.JobDecompose, 0, domain.WorkerDecomposer, "p1", time.Minute)
 	if err != nil || got == nil {

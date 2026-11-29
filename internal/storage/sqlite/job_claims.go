@@ -178,11 +178,11 @@ func (s *Store) CreateAgentRun(ctx context.Context, r *domain.AgentRun) error {
 	_, err := s.DB.ExecContext(ctx,
 		`INSERT INTO agent_runs (id, job_id, job_item_id, role, lens, round, agent, model, outcome, exit_code,
 		   started_at, duration_ms, silent_ms, turns, tokens_in, tokens_out, cache_read, cache_write, cost_usd,
-		   tool_calls, files_changed, lines_added, lines_deleted, claims_made, claims_refuted, phase)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		   tool_calls, files_changed, lines_added, lines_deleted, claims_made, claims_refuted, phase, params)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.JobID, nullable(r.JobItemID), r.Role, r.Lens, r.Round, r.Agent, nullable(r.Model), r.Outcome, r.ExitCode,
 		r.StartedAt, r.DurationMS, r.SilentMS, r.Turns, r.TokensIn, r.TokensOut, r.CacheRead, r.CacheWrite, r.CostUSD,
-		tools, r.FilesChanged, r.LinesAdded, r.LinesDeleted, r.ClaimsMade, r.ClaimsRefuted, phaseOr(r.Phase))
+		tools, r.FilesChanged, r.LinesAdded, r.LinesDeleted, r.ClaimsMade, r.ClaimsRefuted, phaseOr(r.Phase), r.Params.JSON())
 	if err != nil {
 		return fmt.Errorf("create agent run: %w", err)
 	}
@@ -192,7 +192,7 @@ func (s *Store) CreateAgentRun(ctx context.Context, r *domain.AgentRun) error {
 // ListAgentRuns returns a job's agent runs, in the order they ran.
 const agentRunColumns = `id, job_id, job_item_id, role, lens, round, agent, model, outcome, exit_code,
 		   started_at, duration_ms, silent_ms, turns, tokens_in, tokens_out, cache_read, cache_write, cost_usd,
-		   tool_calls, files_changed, lines_added, lines_deleted, claims_made, claims_refuted, phase`
+		   tool_calls, files_changed, lines_added, lines_deleted, claims_made, claims_refuted, phase, params`
 
 func (s *Store) ListAgentRuns(ctx context.Context, jobID string) ([]*domain.AgentRun, error) {
 	rows, err := s.DB.QueryContext(ctx,
@@ -220,16 +220,17 @@ func scanAgentRuns(rows *sql.Rows) ([]*domain.AgentRun, error) {
 	for rows.Next() {
 		r := &domain.AgentRun{}
 		var item, model sql.NullString
-		var tools string
+		var tools, params string
 		var exit, turns, files, added, deleted, made, refuted sql.NullInt64
 		var tin, tout, cr, cw sql.NullInt64
 		var cost sql.NullFloat64
 		if err := rows.Scan(&r.ID, &r.JobID, &item, &r.Role, &r.Lens, &r.Round, &r.Agent, &model, &r.Outcome, &exit,
 			&r.StartedAt, &r.DurationMS, &r.SilentMS, &turns, &tin, &tout, &cr, &cw, &cost,
-			&tools, &files, &added, &deleted, &made, &refuted, &r.Phase); err != nil {
+			&tools, &files, &added, &deleted, &made, &refuted, &r.Phase, &params); err != nil {
 			return nil, err
 		}
 		r.JobItemID, r.Model = item.String, model.String
+		r.Params = domain.ParseModelParams(params)
 		r.ExitCode, r.Turns = intPtr(exit), intPtr(turns)
 		r.FilesChanged, r.LinesAdded, r.LinesDeleted = intPtr(files), intPtr(added), intPtr(deleted)
 		r.ClaimsMade, r.ClaimsRefuted = intPtr(made), intPtr(refuted)

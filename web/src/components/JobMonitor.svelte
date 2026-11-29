@@ -55,13 +55,37 @@
   let openJob = $state<string | null>(null);
   let error = $state('');
   let loaded = $state(false);
-  let note = $state('');
+  /** What happened when someone acted on a job, shown on that job's card
+   *  and gone after a few seconds: with several jobs, a message at the top of
+   *  the pane would not say which one it meant, and it stayed. */
+  let notes = $state<Record<string, { text: string; bad?: boolean }>>({});
+  const NOTE_MS = 6000;
+  const noteTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+  function noteOn(jobId: string, text: string, bad = false) {
+    clearTimeout(noteTimers[jobId]);
+    notes = { ...notes, [jobId]: { text, bad } };
+    noteTimers[jobId] = setTimeout(() => {
+      const { [jobId]: _gone, ...rest } = notes;
+      notes = rest;
+    }, NOTE_MS);
+  }
 
   // Poll rather than stream. A job changes phase every few minutes, so a
   // five-second poll is indistinguishable from live and needs no connection to
   // keep alive across a laptop sleeping — which this product has learned about
   // the hard way.
   let timer: ReturnType<typeof setInterval> | null = null;
+  // The countdown on a job waiting for a usage limit to reset.
+  let nowMs = $state(Date.now());
+  let clockTimer: ReturnType<typeof setInterval> | null = null;
+  const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  function until(iso: string): string {
+    const s = Math.round((new Date(iso).getTime() - nowMs) / 1000);
+    if (s <= 0) return '';
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m`;
+    return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
+  }
 
   // Waiting jobs belong with the running ones, after them, in line order: they
   // are what the machine does next (docs/design/job-queue.md).
@@ -97,6 +121,7 @@
   onMount(() => {
     load();
     timer = setInterval(load, 5000);
+    clockTimer = setInterval(() => (nowMs = Date.now()), 1000);
   });
 
   // A submission reloads at once rather than waiting for the next poll: several
@@ -111,6 +136,7 @@
   });
   onDestroy(() => {
     if (timer) clearInterval(timer);
+    if (clockTimer) clearInterval(clockTimer);
   });
 
   async function open(id: string) {
@@ -126,33 +152,31 @@
   }
 
   async function act(kind: 'pause' | 'cancel' | 'resume', j: Job) {
-    note = '';
     try {
       if (kind === 'resume') {
         const p = await api.resumeJob(j.id);
-        note = p.starts_now ? 'Resuming where it stopped.' : `Back in line to resume, ${ordinal(p.position)}.`;
+        noteOn(j.id, p.starts_now ? 'Resuming where it stopped.' : `Back in line to resume, ${ordinal(p.position)}.`);
         tab = 'running';
       } else if (kind === 'pause') {
         const r = await api.pauseJob(j.id);
         // Say what actually happens. A model call is atomic, so the stop lands
         // at the next checkpoint and the button must not imply otherwise.
-        note = r.note;
+        if (r.note) noteOn(j.id, r.note);
       } else {
         await api.cancelJob(j.id);
       }
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      noteOn(j.id, e instanceof Error ? e.message : String(e), true);
     }
   }
 
   async function reprioritise(j: Job, p: JobPriority) {
-    note = '';
     try {
       await api.setJobPriority(j.id, p);
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      noteOn(j.id, e instanceof Error ? e.message : String(e), true);
     }
   }
 
@@ -238,7 +262,6 @@
        every project, so it shows on both tabs. -->
   <JobAnalytics />
   {#if error}<p class="err" role="alert">{error}</p>{/if}
-  {#if note}<p class="note">{note}</p>{/if}
 
   <!-- ── Runs ─────────────────────────────────────────────────────────── -->
   {#if !loaded}
@@ -353,8 +376,26 @@
             <button class="btn" onclick={() => act('resume', j)}>Resume</button>
           {/if}
         </div>
+        {#if notes[j.id]}
+          <p class="jobnote" class:bad={notes[j.id].bad} role="status">{notes[j.id].text}</p>
+        {/if}
 
         {#if j.error}<p class="joberr">{j.error}</p>{/if}
+        {#if j.status === 'paused' && j.paused_by === 'limit'}
+          <!-- Out of allowance with the provider. Nothing to fix: it clears by
+               itself, and the job goes back in line when it does. -->
+          <p class="jobhint">
+            {#if j.resume_at}
+              Out of allowance. Resumes on its own at {clock(j.resume_at)}{until(j.resume_at) ? ` (in ${until(j.resume_at)})` : ' (any moment now)'}, with the items it had not reached. Resume tries again now.
+            {:else}
+              Out of allowance. Resume tries again; the job carries on with the items it had not reached.
+            {/if}
+          </p>
+        {:else if j.status === 'paused' && j.paused_by === 'problem'}
+          <!-- Paused because a role could not start: every item would have
+               failed the same way. Its items are kept in line. -->
+          <p class="jobhint">Fix this in Settings (Workflows or Models), then Resume: the job carries on with the items it had not reached.</p>
+        {/if}
 
         {#if openJob === j.id && j.type === 'fix_findings'}
           <!-- A fix run's story is its items, not its phases: what each came
@@ -399,7 +440,12 @@
 </div>
 
 <style>
-  .monitor { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; }
+  /* The pane's body hides what overflows it, so the monitor scrolls itself.
+     Its rows must not shrink to fit: a card with overflow hidden would be
+     squeezed to nothing instead of pushing the list past the edge. */
+  .monitor { display: flex; flex-direction: column; gap: 1rem; padding: 1rem;
+             flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .monitor > :global(*) { flex-shrink: 0; }
   header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
   .tabs { display: flex; gap: 0.25rem; }
   .tabs button { background: none; border: 1px solid transparent; border-radius: 6px;
@@ -409,6 +455,9 @@
   .muted { color: var(--text-dim); font-size: 0.85rem; }
   .err { color: var(--danger, #f88); font-size: 0.85rem; }
   .note { color: #d69b30; font-size: 0.85rem; }
+  .jobhint { margin: -0.3rem 0.7rem 0.5rem 2.3rem; font-size: 0.76rem; color: var(--p-999999); }
+  .jobnote { margin: 0 0.7rem 0.4rem 2.3rem; font-size: 0.78rem; color: var(--ok, #4caf72); }
+  .jobnote.bad { color: var(--danger, #e74c3c); }
 
   .spacer { flex: 1; }
   .sm.review { border-color: var(--accent); color: var(--accent); }

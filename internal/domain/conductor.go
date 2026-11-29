@@ -256,15 +256,18 @@ const (
 // AgentRun is what one agent run consumed and produced. Pointers are what an
 // agent may not report: nil is unknown, which is not zero.
 type AgentRun struct {
-	ID            string         `json:"id"`
-	JobID         string         `json:"job_id"`
-	JobItemID     string         `json:"job_item_id,omitempty"`
-	Role          string         `json:"role"`
-	Lens          string         `json:"lens,omitempty"`
-	Round         int            `json:"round"`
-	Phase         string         `json:"phase"`
-	Agent         string         `json:"agent"`
-	Model         string         `json:"model,omitempty"`
+	ID        string `json:"id"`
+	JobID     string `json:"job_id"`
+	JobItemID string `json:"job_item_id,omitempty"`
+	Role      string `json:"role"`
+	Lens      string `json:"lens,omitempty"`
+	Round     int    `json:"round"`
+	Phase     string `json:"phase"`
+	Agent     string `json:"agent"`
+	Model     string `json:"model,omitempty"`
+	// Params is what the model ran with, so two runs on the same model with
+	// different parameters are different evidence.
+	Params        ModelParams    `json:"params,omitempty"`
 	Outcome       string         `json:"outcome"`
 	ExitCode      *int           `json:"exit_code,omitempty"`
 	StartedAt     time.Time      `json:"started_at"`

@@ -12,6 +12,7 @@
 ============================================================================= -->
 
 <script lang="ts">
+  import { summary as paramsSummary } from '../lib/modelParams';
   import { onMount, onDestroy } from 'svelte';
   import * as api from '../lib/api';
   import type { FixJobItem, AgentRun, JobDecision } from '../lib/api';
@@ -75,6 +76,10 @@
 
   const fixed = $derived(items.filter((i) => i.status === 'fixed').length);
   const waiting = $derived(items.filter((i) => i.status === 'waiting').length);
+  // Skipped items were never work for this job (already fixed, dismissed):
+  // counting them made a 185-item job read as 189.
+  const skippedN = $derived(items.filter((i) => i.status === 'skipped').length);
+  const toWork = $derived(items.length - skippedN);
   const labels = $derived([...new Set(items.flatMap((i) => i.labels ?? []))]);
 
   // Tokens: every run's, including the ones still going on, whose numbers are
@@ -195,7 +200,7 @@
     </div>
   {/if}
   <div class="summary">
-    {fixed} fixed · {waiting} waiting on you · {items.length} item{items.length === 1 ? '' : 's'}
+    {fixed} fixed · {waiting} waiting on you · {toWork} item{toWork === 1 ? '' : 's'}{skippedN ? ` · ${skippedN} skipped` : ''}
     {#if sum(jobTok) > 0}· <span class="tok" title={tokTitle(jobTok)}>{k(sum(jobTok))} tokens</span>{/if}
     {#each labels as l}<span class="label" class:warn={l === 'uncontained'}>{l}</span>{/each}
   </div>
@@ -220,7 +225,13 @@
         <!-- What the agents working this item have used so far, live. -->
         <div class="live-use">
           {#each liveOf(i) as r (r.id)}
-            <span title={tokTitle(tokOf([r]))}>{roleOf(r)}: {known(r) ? `${k(sum(tokOf([r])))} tokens` : 'starting'}{r.turns ? ` · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : ''}</span>
+            {@const f = i.failures?.[r.id]}
+            <span title={tokTitle(tokOf([r]))}>{roleOf(r)}: {known(r) ? `${k(sum(tokOf([r])))} tokens` : 'starting'}{r.turns ? ` · ${r.turns} turn${r.turns === 1 ? '' : 's'}` : ''}{#if f}<span class:failing={f.in_a_row >= 2}>{' · '}{f.failed} call{f.failed === 1 ? '' : 's'} failed</span>{/if}</span>
+            {#if f?.last && f.in_a_row >= 2}
+              <!-- The same failure again and again: the agent is not getting
+                   past it. Said here, while it happens, not only in its log. -->
+              <span class="lastfail" title={f.last}>failing {f.in_a_row}× in a row — {f.last}</span>
+            {/if}
           {/each}
         </div>
       {/if}
@@ -280,7 +291,7 @@
                 {#each i.runs as r (r.id)}
                   <tr class:live={r.outcome === 'running'}>
                     <td>{who(r)}</td>
-                    <td class="mono">{r.model || r.agent || '—'}</td>
+                    <td class="mono" title={paramsSummary(r.params)}>{r.model || r.agent || '—'}{paramsSummary(r.params) ? '*' : ''}</td>
                     <td>{r.outcome === 'running' ? 'working…' : r.outcome}</td>
                     <td>{secs(r.duration_ms)}</td>
                     <td>{r.turns ?? '—'}</td>
@@ -359,6 +370,8 @@
     padding-left: 1.4rem;
   }
   .live-use span { cursor: help; }
+  .live-use .failing { color: var(--warn, #e0a030); }
+  .live-use .lastfail { flex-basis: 100%; color: var(--warn, #e0a030); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .runs { border-collapse: collapse; font-size: 0.72rem; width: 100%; max-width: 40rem; }
   .runs th { text-align: left; color: var(--text-dim); font-weight: normal; padding: 0.1rem 0.6rem 0.1rem 0; }
   .runs td { padding: 0.1rem 0.6rem 0.1rem 0; white-space: nowrap; }

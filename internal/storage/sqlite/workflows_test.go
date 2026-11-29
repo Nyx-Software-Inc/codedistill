@@ -184,3 +184,78 @@ func TestUserDefinedWorkflowRoundTrips(t *testing.T) {
 		t.Error("delete did not remove it")
 	}
 }
+
+// What a model said about itself lives on the provider, read-only; the knobs
+// a role sets live on the step, or on its lens binding for a challenger with a
+// model of its own (docs/design/model-parameters.md).
+func TestKnobsRoundTripOnStepAndLensAndDescriptionOnProvider(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := fixedTime(t)
+	p := seedProvider(t, s, "p-qwen", "qwen3", true)
+	desc := domain.ModelDescription{Capabilities: []string{"completion", "thinking"}, Defaults: map[string]any{"temperature": 0.6}, Source: "api/show"}
+	if err := s.SetProviderDescription(ctx, p.ID, desc); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetModelProvider(ctx, p.ID)
+	if !got.Described.Can("thinking") || got.Described.Defaults["temperature"] != 0.6 {
+		t.Fatalf("description did not round-trip: %+v", got.Described)
+	}
+	// A form round-trip cannot overwrite it.
+	got.UpdatedAt = now
+	if err := s.UpdateModelProvider(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := s.GetModelProvider(ctx, p.ID); !again.Described.Can("thinking") {
+		t.Error("updating the provider lost what the model said")
+	}
+
+	// The step's knobs.
+	if err := s.SetStepParams(ctx, "fix_findings", 1, domain.ModelParams{"think": false}, now); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ := s.GetWorkflow(ctx, "fix_findings")
+	var st *domain.WorkflowStep
+	for i := range wf.Steps {
+		if wf.Steps[i].Ordinal == 1 {
+			st = &wf.Steps[i]
+		}
+	}
+	if st == nil || st.Params["think"] != false {
+		t.Fatalf("step knobs did not round-trip: %+v", st)
+	}
+	if err := s.SetStepParams(ctx, "fix_findings", 99, nil, now); err == nil {
+		t.Error("a step that does not exist took knobs")
+	}
+
+	// A lens keeps knobs only once it has a model of its own.
+	if err := s.SetLensParams(ctx, "fix_findings", "security", domain.ModelParams{"think": false}); err == nil {
+		t.Error("a lens with no model of its own took knobs")
+	}
+	if err := s.SetLensProvider(ctx, "fix_findings", "security", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLensParams(ctx, "fix_findings", "security", domain.ModelParams{"think": false}); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = s.GetWorkflow(ctx, "fix_findings")
+	if wf.LensParams["security"]["think"] != false {
+		t.Fatalf("lens knobs did not round-trip: %+v", wf.LensParams)
+	}
+	// Changing the lens's model keeps its knobs; taking it away drops them.
+	other := seedProvider(t, s, "p-other", "other", true)
+	if err := s.SetLensProvider(ctx, "fix_findings", "security", other.ID); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = s.GetWorkflow(ctx, "fix_findings")
+	if _, has := wf.LensParams["security"]; !has {
+		t.Error("changing the lens's model lost its knobs")
+	}
+	if err := s.SetLensProvider(ctx, "fix_findings", "security", ""); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = s.GetWorkflow(ctx, "fix_findings")
+	if _, has := wf.LensParams["security"]; has {
+		t.Error("a lens back on the challengers' model kept knobs it has nowhere to apply")
+	}
+}

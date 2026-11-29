@@ -46,6 +46,13 @@ type Description struct {
 	Quantization  string   `json:"quantization,omitempty"`
 	Capabilities  []string `json:"capabilities,omitempty"`
 
+	// Defaults are how the model runs when nobody says otherwise, as the
+	// vendor stated them: Ollama's Modelfile parameters (temperature, top_p,
+	// top_k…), Gemini's per-model temperature/topP/topK. Keyed by the knob
+	// names the chat adapters use (docs/design/model-parameters.md). Nil
+	// when the vendor does not say — never filled from a table.
+	Defaults map[string]any `json:"defaults,omitempty"`
+
 	// Source records how this was learned, so a UI can distinguish a fact the
 	// server stated from a number a human typed.
 	Source string `json:"source,omitempty"` // "api/show" | "models" | ""
@@ -105,6 +112,7 @@ func describeOllama(ctx context.Context, hc *http.Client, t Target) (Description
 	var out struct {
 		ModelInfo    map[string]any `json:"model_info"`
 		Capabilities []string       `json:"capabilities"`
+		Parameters   string         `json:"parameters"`
 		Details      struct {
 			Family            string `json:"family"`
 			ParameterSize     string `json:"parameter_size"`
@@ -118,7 +126,8 @@ func describeOllama(ctx context.Context, hc *http.Client, t Target) (Description
 	d := Description{
 		Family: out.Details.Family, ParameterSize: out.Details.ParameterSize,
 		Quantization: out.Details.QuantizationLevel, Capabilities: out.Capabilities,
-		Source: "api/show",
+		Defaults: parseOllamaParameters(out.Parameters),
+		Source:   "api/show",
 	}
 	// The key is architecture-prefixed — qwen2.context_length, llama.context_length
 	// — so it is found by suffix rather than by guessing the family name.
@@ -203,16 +212,66 @@ func describeGemini(ctx context.Context, hc *http.Client, t Target) (Description
 		DisplayName                string   `json:"displayName"`
 		InputTokenLimit            int      `json:"inputTokenLimit"`
 		SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		Temperature                *float64 `json:"temperature"`
+		TopP                       *float64 `json:"topP"`
+		TopK                       *float64 `json:"topK"`
+		Thinking                   bool     `json:"thinking"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Description{}, fmt.Errorf("unreadable response: %w", err)
 	}
-	return Description{
+	d := Description{
 		ContextLength: out.InputTokenLimit,
 		Family:        out.DisplayName,
 		Capabilities:  out.SupportedGenerationMethods,
 		Source:        "models",
-	}, nil
+	}
+	if out.Thinking {
+		// The one capability name the knob catalogue looks for, whatever
+		// the vendor calls it.
+		d.Capabilities = append(d.Capabilities, "thinking")
+	}
+	for k, v := range map[string]*float64{"temperature": out.Temperature, "top_p": out.TopP, "top_k": out.TopK} {
+		if v != nil {
+			if d.Defaults == nil {
+				d.Defaults = map[string]any{}
+			}
+			d.Defaults[k] = *v
+		}
+	}
+	return d, nil
+}
+
+// parseOllamaParameters reads /api/show's "parameters": one "name value" per
+// line, as the Modelfile wrote them. "stop" lines are the chat template's
+// business and are left out; everything else is a default a role may
+// override. Numbers become numbers, so a form can show them as such.
+func parseOllamaParameters(text string) map[string]any {
+	var out map[string]any
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] == "stop" {
+			continue
+		}
+		if out == nil {
+			out = map[string]any{}
+		}
+		val := strings.Join(fields[1:], " ")
+		var n float64
+		if _, err := fmt.Sscanf(val, "%g", &n); err == nil && strings.TrimSpace(fmt.Sprintf("%g", n)) == strings.TrimSpace(val) {
+			out[fields[0]] = n
+			continue
+		}
+		switch val {
+		case "true":
+			out[fields[0]] = true
+		case "false":
+			out[fields[0]] = false
+		default:
+			out[fields[0]] = strings.Trim(val, `"`)
+		}
+	}
+	return out
 }
 
 // geminiAuth uses the header rather than ?key=, so a credential does not end up

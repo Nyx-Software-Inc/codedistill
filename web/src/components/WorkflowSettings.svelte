@@ -8,7 +8,9 @@
 -->
 <script lang="ts">
   import * as api from '../lib/api';
-  import type { Workflow, ModelProvider } from '../lib/api';
+  import type { Workflow, ModelProvider, ModelParams } from '../lib/api';
+  import ModelParamsEditor from './ModelParamsEditor.svelte';
+  import { summary as paramsSummary } from '../lib/modelParams';
 
   let workflows = $state<Workflow[]>([]);
   /** How each agent role will run, or why it cannot (Fix scanner findings). */
@@ -38,7 +40,8 @@
 
   /** The agent role behind a step of Fix scanner findings, if it is one. */
   function roleOf(wf: Workflow, workerType: string) {
-    if (wf.id !== 'fix_findings') return undefined;
+    // Each challenger says what it runs on in its own row.
+    if (wf.id !== 'fix_findings' || workerType === 'challenger') return undefined;
     return agents?.roles.find((r) => r.worker_type === workerType);
   }
 
@@ -68,6 +71,63 @@
       error = e instanceof Error ? e.message : String(e);
     }
   }
+  /** The model a challenger runs on, saved at once. */
+  async function chooseLensModel(wf: Workflow, lens: string, name: string, providerId: string) {
+    try {
+      const r = await api.setLensProvider(wf.id, lens, providerId);
+      await load();
+      const p = providers.find((x) => x.id === providerId);
+      saved = p ? `The ${name} now runs on ${p.name}.${droppedNote(r?.dropped)}` : `The ${name} runs on the challengers' model.`;
+      error = '';
+      setTimeout(() => (saved = ''), 4000);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+  /** What a challenger runs on, as Settings → Agents resolved it. */
+  function lensRunsOn(lens: string) {
+    return agents?.roles.find((r) => r.worker_type === 'challenger' && r.lens === lens);
+  }
+
+  /** What a model switch left behind: knobs the new model does not take. */
+  const droppedNote = (dropped?: string[]) =>
+    dropped?.length ? ` It does not take ${dropped.join(', ')}, so ${dropped.length === 1 ? 'that setting was' : 'those settings were'} dropped.` : '';
+
+  /** The model behind a provider id, for a role's defaults. */
+  const providerOf = (id?: string) => providers.find((p) => p.id === id);
+
+  /** Which roles have their parameters open. A role's overrides are rarely
+   *  touched, so they sit behind a disclosure rather than on every row. */
+  let open = $state<Record<string, boolean>>({});
+  const toggle = (key: string) => (open = { ...open, [key]: !open[key] });
+
+  /** A step's overrides of its model's parameters, saved at once. */
+  async function tuneStep(wf: Workflow, ordinal: number, who: string, p: ModelParams) {
+    try {
+      await api.setStepParams(wf.id, ordinal, p);
+      await load();
+      const s = paramsSummary(p);
+      saved = s ? `${who}: ${s}.` : `${who} runs on its model's defaults.`;
+      error = '';
+      setTimeout(() => (saved = ''), 4000);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+  /** A challenger's overrides of its own model's parameters, saved at once. */
+  async function tuneLens(wf: Workflow, lens: string, name: string, p: ModelParams) {
+    try {
+      await api.setLensParams(wf.id, lens, p);
+      await load();
+      const s = paramsSummary(p);
+      saved = s ? `The ${name}: ${s}.` : `The ${name} runs on its model's defaults.`;
+      error = '';
+      setTimeout(() => (saved = ''), 4000);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
   function toggleLens(wf: Workflow, id: string, on: boolean) {
     const next = api.LENSES.map((l) => l.id).filter((l) => (l === id ? on : wf.lenses.includes(l)));
     void coordinate(wf, wf.coordinator, next);
@@ -75,10 +135,10 @@
 
   async function choose(wf: Workflow, ordinal: number, providerId: string) {
     try {
-      await api.setStepProvider(wf.id, ordinal, providerId);
+      const r = await api.setStepProvider(wf.id, ordinal, providerId);
       await load();
       const p = providers.find((x) => x.id === providerId);
-      saved = p ? `${wf.name} now runs on ${p.name}.` : `${wf.name} is back to the default model.`;
+      saved = p ? `${wf.name} now runs on ${p.name}.${droppedNote(r?.dropped)}` : `${wf.name} is back to the default model.`;
       setTimeout(() => (saved = ''), 4000);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -149,18 +209,55 @@
             </p>
             <div class="row lenses">
               <span class="label">Challengers</span>
-              <div class="checks">
-                <label class="lens fixed" title="Attacks every change in every round, and a security finding's plan. Not optional.">
-                  <input type="checkbox" checked disabled /> Security Exploiter <span class="always">every change</span>
-                </label>
-                {#each api.LENSES as l (l.id)}
-                  <label class="lens" title={l.question}>
-                    <input type="checkbox" checked={w.lenses.includes(l.id)}
-                           onchange={(e) => toggleLens(w, l.id, e.currentTarget.checked)} />
-                    {l.name}
+              <span class="hint inline">Each runs as its own agent, blind to how the change was made. Tick the ones to run, and give any of them a model of its own.</span>
+            </div>
+            <!-- One row per challenger: whether it runs, and on what. A
+                 challenger with no model of its own runs on the Challengers
+                 step's model, below. -->
+            <div class="lensrows">
+              {#each [{ id: 'security', name: 'Security Exploiter', question: 'Attacks every change in every round, and a security finding\'s plan. Not optional.' }, ...api.LENSES] as l (l.id)}
+                {@const on = l.id === 'security' || w.lenses.includes(l.id)}
+                {@const runs = lensRunsOn(l.id)}
+                <div class="lensrow" class:off={!on}>
+                  <label class="lens" class:fixed={l.id === 'security'} title={l.question}>
+                    {#if l.id === 'security'}
+                      <input type="checkbox" checked disabled /> {l.name} <span class="always">every change</span>
+                    {:else}
+                      <input type="checkbox" checked={on} onchange={(e) => toggleLens(w, l.id, e.currentTarget.checked)} />
+                      {l.name}
+                    {/if}
                   </label>
-                {/each}
-              </div>
+                  <div class="lenspick">
+                    <select value={w.lens_providers?.[l.id] ?? ''} disabled={!on}
+                            aria-label="Model for the {l.name}"
+                            onchange={(e) => chooseLensModel(w, l.id, l.name, e.currentTarget.value)}>
+                      <option value="">— the Challengers model —</option>
+                      {#each providers as p (p.id)}
+                        <option value={p.id}>{p.name}{p.is_local ? '' : ' (off this machine)'}</option>
+                      {/each}
+                    </select>
+                    {#if on && runs?.unavailable}
+                      <p class="short">Cannot run: {runs.unavailable}</p>
+                    {:else if on && runs}
+                      <p class="need">runs through {via(runs.runs_on)}{runs.model ? ` · ${runs.model}` : ''}{paramsSummary(runs.params) ? ` · ${paramsSummary(runs.params)}` : ''}</p>
+                    {/if}
+                    {#if on && w.lens_providers?.[l.id]}
+                      {@const own = providerOf(w.lens_providers[l.id])}
+                      {@const key = `${w.id}/lens/${l.id}`}
+                      <button class="tune" type="button" onclick={() => toggle(key)} aria-expanded={!!open[key]}>
+                        {open[key] ? '▾' : '▸'} Parameters{paramsSummary(w.lens_params?.[l.id]) ? ` · ${paramsSummary(w.lens_params?.[l.id])}` : ''}
+                      </button>
+                      {#if open[key] && own}
+                        <div class="tunebox">
+                          <p class="hint inline">What {own.name} takes, as it reported it. Blank is the model's own default; only what you set is saved.</p>
+                          <ModelParamsEditor compact value={w.lens_params?.[l.id] ?? {}} knobs={own.knobs ?? []}
+                                             onchange={(p) => tuneLens(w, l.id, l.name, p)} />
+                        </div>
+                      {/if}
+                    {/if}
+                  </div>
+                </div>
+              {/each}
             </div>
           </div>
         {/if}
@@ -168,8 +265,9 @@
         {#each w.steps as st (st.ordinal)}
           <div class="step">
             <div class="who">
-              <span class="worker">{roleOf(w, st.worker_type)?.role ?? st.worker_type}</span>
-              {#if st.label}<span class="what">{st.label}</span>{/if}
+              <span class="worker">{st.worker_type === 'challenger' ? 'Challengers' : (roleOf(w, st.worker_type)?.role ?? st.worker_type)}</span>
+              {#if st.worker_type === 'challenger'}<span class="what">The model for every challenger above without one of its own.</span>
+              {:else if st.label}<span class="what">{st.label}</span>{/if}
             </div>
             <div class="pick">
               <select
@@ -185,7 +283,7 @@
                 <p class="short">Cannot run: {roleOf(w, st.worker_type)?.unavailable}</p>
               {:else if roleOf(w, st.worker_type)}
                 {@const role = roleOf(w, st.worker_type)!}
-                <p class="need">runs through {via(role.runs_on)}{role.model ? ` · ${role.model}` : ''}</p>
+                <p class="need">runs through {via(role.runs_on)}{role.model ? ` · ${role.model}` : ''}{paramsSummary(role.params) ? ` · ${paramsSummary(role.params)}` : ''}</p>
               {/if}
               {#if st.needs_context && st.context_tokens && st.context_tokens < st.needs_context}
                 <!-- Caught here rather than as a truncated answer forty minutes
@@ -197,6 +295,21 @@
                 </p>
               {:else if st.needs_context}
                 <p class="need">needs to read {st.needs_context.toLocaleString()} tokens</p>
+              {/if}
+              {#if st.provider_id}
+                {@const own = providerOf(st.provider_id)}
+                {@const key = `${w.id}/step/${st.ordinal}`}
+                {@const who = st.worker_type === 'challenger' ? 'Challengers' : (roleOf(w, st.worker_type)?.role ?? st.worker_type)}
+                <button class="tune" type="button" onclick={() => toggle(key)} aria-expanded={!!open[key]}>
+                  {open[key] ? '▾' : '▸'} Parameters{paramsSummary(st.params) ? ` · ${paramsSummary(st.params)}` : ''}
+                </button>
+                {#if open[key] && own}
+                  <div class="tunebox">
+                    <p class="hint inline">What {own.name} takes, as it reported it{st.worker_type === 'challenger' ? ', for every challenger without a model of its own' : ''}. Blank is the model's own default; only what you set is saved.</p>
+                    <ModelParamsEditor compact value={st.params ?? {}} knobs={own.knobs ?? []}
+                                       onchange={(p) => tuneStep(w, st.ordinal, who, p)} />
+                  </div>
+                {/if}
               {/if}
             </div>
           </div>
@@ -245,7 +358,13 @@
   .seg button + button { border-left: 1px solid var(--p-3a3a3a); }
   .seg button.on { background: var(--p-2a2a2a); color: var(--p-e0e0e0); }
   .hint { margin: 0 0 0 14rem; font-size: 0.74rem; color: var(--p-888888); max-width: 40rem; }
-  .checks { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 0.35rem 0.9rem; }
+  .hint.inline { margin: 0; }
+  .lensrows { display: flex; flex-direction: column; gap: 0.3rem; }
+  .lensrow { display: flex; gap: 1rem; align-items: flex-start; }
+  .lensrow .lens { flex: 0 0 13rem; padding-top: 0.3rem; }
+  .lensrow.off .lens { color: var(--p-888888); }
+  .lenspick { flex: 1; min-width: 0; }
+  @media (max-width: 640px) { .lensrow { flex-wrap: wrap; } .lensrow .lens { flex-basis: 100%; } }
   .lens { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; cursor: pointer; }
   .lens.fixed { cursor: help; color: var(--p-aaaaaa); }
   .always { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--p-777777); }
@@ -254,6 +373,12 @@
     .coord .label { flex-basis: 100%; }
     .hint { margin-left: 0; }
   }
+  .tune {
+    margin: 0.3rem 0 0; padding: 0; background: none; border: 0;
+    color: var(--p-999999); font: inherit; font-size: 0.72rem; cursor: pointer; text-align: left;
+  }
+  .tune:hover { color: var(--p-e0e0e0); }
+  .tunebox { margin: 0.35rem 0 0.2rem; display: flex; flex-direction: column; gap: 0.35rem; }
   .short { margin: 0.25rem 0 0; font-size: 0.76rem; color: var(--danger, #e74c3c); }
   .need { margin: 0.25rem 0 0; font-size: 0.72rem; color: var(--p-777777); }
   .err { color: var(--danger, #e74c3c); font-size: 0.82rem; }

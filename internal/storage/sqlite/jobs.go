@@ -27,7 +27,7 @@ import (
 const jobColumns = `id, project_id, type, scope_kind, scope_id, scope_label,
 	status, phase, done, total, model, tokens_in, tokens_out, error,
 	created_by, started_at, updated_at, finished_at, branch, base_sha,
-	priority, queued_at, paused_by`
+	priority, queued_at, paused_by, resume_at`
 
 // CreateJob records the start of a run, or fills in one the queue has just
 // started.
@@ -57,7 +57,7 @@ func (s *Store) CreateJob(ctx context.Context, j *domain.Job) error {
 	}
 	res, err := s.DB.ExecContext(ctx,
 		`INSERT INTO jobs (`+jobColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 		 ON CONFLICT (id) DO UPDATE SET
 		   scope_kind = excluded.scope_kind, scope_id = excluded.scope_id,
 		   scope_label = excluded.scope_label, phase = excluded.phase,
@@ -183,13 +183,57 @@ func (s *Store) PauseJob(ctx context.Context, id, by string, at time.Time) (bool
 	return n == 1, nil
 }
 
+// PauseJobOnProblem pauses a running job that cannot go on until its setup
+// is fixed, with the reason as the job's error: where the job card shows it,
+// and cleared when the job is resumed.
+func (s *Store) PauseJobOnProblem(ctx context.Context, id, reason string, at time.Time) error {
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE jobs SET status = ?, paused_by = ?, error = ?, updated_at = ?, finished_at = ? WHERE id = ? AND status = ?`,
+		domain.JobPaused, domain.PausedByProblem, reason, at, at, id, domain.JobRunning); err != nil {
+		return fmt.Errorf("pause job on a problem: %w", err)
+	}
+	return nil
+}
+
+// PauseJobOnLimit pauses a running job its provider refused for the account's
+// sake (a plan's usage limit), to go back in line on its own at resumeAt. The
+// reason is the job's error, as for any problem.
+func (s *Store) PauseJobOnLimit(ctx context.Context, id, reason string, at, resumeAt time.Time) error {
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE jobs SET status = ?, paused_by = ?, error = ?, updated_at = ?, finished_at = ?, resume_at = ? WHERE id = ? AND status = ?`,
+		domain.JobPaused, domain.PausedByLimit, reason, at, at, resumeAt, id, domain.JobRunning); err != nil {
+		return fmt.Errorf("pause job on a limit: %w", err)
+	}
+	return nil
+}
+
+// JobsDueToResume are the jobs paused on a limit whose time has come.
+func (s *Store) JobsDueToResume(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id FROM jobs WHERE status = ? AND paused_by = ? AND resume_at IS NOT NULL AND resume_at <= ?`,
+		domain.JobPaused, domain.PausedByLimit, now)
+	if err != nil {
+		return nil, fmt.Errorf("jobs due to resume: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // RequeueJob puts a paused or interrupted job back in line to resume. It keeps
 // its place: when it first joined the line, or when it first started for a job
 // that never waited. by is kept as the reason it is waiting again ("" for a
 // person resuming it).
 func (s *Store) RequeueJob(ctx context.Context, id, by string, at time.Time) (bool, error) {
 	res, err := s.DB.ExecContext(ctx,
-		`UPDATE jobs SET status = ?, paused_by = ?, updated_at = ?, finished_at = NULL, error = NULL,
+		`UPDATE jobs SET status = ?, paused_by = ?, updated_at = ?, finished_at = NULL, error = NULL, resume_at = NULL,
 		        queued_at = COALESCE(queued_at, started_at)
 		 WHERE id = ? AND status IN (?, ?)`,
 		domain.JobQueued, nullable(by), at, id, domain.JobPaused, domain.JobInterrupted)
@@ -394,12 +438,12 @@ type rowScanner interface{ Scan(dest ...any) error }
 func scanJob(r rowScanner) (*domain.Job, error) {
 	j := &domain.Job{}
 	var scopeKind, scopeID, scopeLabel, phase, model, errMsg, createdBy, branch, baseSHA sql.NullString
-	var finished, queued sql.NullTime
+	var finished, queued, resume sql.NullTime
 	var pausedBy sql.NullString
 	err := r.Scan(&j.ID, &j.ProjectID, &j.Type, &scopeKind, &scopeID, &scopeLabel,
 		&j.Status, &phase, &j.Done, &j.Total, &model, &j.TokensIn, &j.TokensOut,
 		&errMsg, &createdBy, &j.StartedAt, &j.UpdatedAt, &finished, &branch, &baseSHA,
-		&j.Priority, &queued, &pausedBy)
+		&j.Priority, &queued, &pausedBy, &resume)
 	j.PausedBy = pausedBy.String
 	if err != nil {
 		return nil, err
@@ -407,6 +451,10 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 	if queued.Valid {
 		t := queued.Time
 		j.QueuedAt = &t
+	}
+	if resume.Valid {
+		t := resume.Time
+		j.ResumeAt = &t
 	}
 	j.Branch, j.BaseSHA = branch.String, baseSHA.String
 	j.ScopeKind, j.ScopeID, j.ScopeLabel = scopeKind.String, scopeID.String, scopeLabel.String

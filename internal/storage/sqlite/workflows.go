@@ -51,6 +51,8 @@ func (s *Store) ListWorkflows(ctx context.Context) ([]*domain.Workflow, error) {
 			return nil, err
 		}
 		w.Lenses = splitLenses(lenses)
+		w.LensProviders = map[string]string{}
+		w.LensParams = map[string]domain.ModelParams{}
 		w.Description = desc.String
 		w.Builtin, w.Resumable, w.Enabled = builtin != 0, resumable != 0, enabled != 0
 		w.FixedPriority = fixed != 0
@@ -65,11 +67,30 @@ func (s *Store) ListWorkflows(ctx context.Context) ([]*domain.Workflow, error) {
 		return out, nil
 	}
 
+	lrows, err := s.DB.QueryContext(ctx, `SELECT workflow_id, lens, provider_id, params FROM workflow_lens_providers`)
+	if err != nil {
+		return nil, fmt.Errorf("list lens models: %w", err)
+	}
+	for lrows.Next() {
+		var wf, lens, prov, lparams string
+		if err := lrows.Scan(&wf, &lens, &prov, &lparams); err != nil {
+			lrows.Close()
+			return nil, err
+		}
+		if w := byID[wf]; w != nil {
+			w.LensProviders[lens] = prov
+			if lp := domain.ParseModelParams(lparams); !lp.IsZero() {
+				w.LensParams[lens] = lp
+			}
+		}
+	}
+	lrows.Close()
+
 	// Steps, with the provider resolved. LEFT JOIN because a step with no
 	// provider is the normal starting state, not an error.
 	srows, err := s.DB.QueryContext(ctx,
 		`SELECT st.workflow_id, st.ordinal, st.worker_type, st.label,
-		        st.needs_context, st.provider_id, p.name, p.is_local, p.context_tokens
+		        st.needs_context, st.provider_id, p.name, p.is_local, p.context_tokens, st.params
 		 FROM workflow_steps st
 		 LEFT JOIN model_providers p ON p.id = st.provider_id
 		 ORDER BY st.workflow_id, st.ordinal`)
@@ -82,11 +103,13 @@ func (s *Store) ListWorkflows(ctx context.Context) ([]*domain.Workflow, error) {
 		var st domain.WorkflowStep
 		var label, provID, provName sql.NullString
 		var isLocal, ctxTokens sql.NullInt64
+		var sparams string
 		if err := srows.Scan(&wid, &st.Ordinal, &st.WorkerType, &label,
-			&st.NeedsContext, &provID, &provName, &isLocal, &ctxTokens); err != nil {
+			&st.NeedsContext, &provID, &provName, &isLocal, &ctxTokens, &sparams); err != nil {
 			return nil, err
 		}
 		st.Label, st.ProviderID, st.ProviderName = label.String, provID.String, provName.String
+		st.Params = domain.ParseModelParams(sparams)
 		st.ProviderLocal, st.ContextTokens = isLocal.Int64 != 0, int(ctxTokens.Int64)
 		if w := byID[wid]; w != nil {
 			w.Steps = append(w.Steps, st)
@@ -258,13 +281,62 @@ func (s *Store) CreateWorkflow(ctx context.Context, w *domain.Workflow) error {
 			prov = st.ProviderID
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO workflow_steps (workflow_id, ordinal, worker_type, label, needs_context, provider_id)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			w.ID, i, st.WorkerType, st.Label, st.NeedsContext, prov); err != nil {
+			`INSERT INTO workflow_steps (workflow_id, ordinal, worker_type, label, needs_context, provider_id, params)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, i, st.WorkerType, st.Label, st.NeedsContext, prov, st.Params.JSON()); err != nil {
 			return fmt.Errorf("create workflow step %d: %w", i, err)
 		}
 	}
 	return tx.Commit()
+}
+
+// SetStepParams sets the knobs a step sets on its model
+// (docs/design/model-parameters.md). Empty clears them.
+func (s *Store) SetStepParams(ctx context.Context, workflowID string, ordinal int, p domain.ModelParams, at time.Time) error {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE workflow_steps SET params = ? WHERE workflow_id = ? AND ordinal = ?`,
+		p.JSON(), workflowID, ordinal)
+	if err != nil {
+		return fmt.Errorf("set step params: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("no step %d in workflow %q", ordinal, workflowID)
+	}
+	_, err = s.DB.ExecContext(ctx, `UPDATE workflows SET updated_at = ? WHERE id = ?`, at, workflowID)
+	return err
+}
+
+// SetLensParams sets the knobs a challenger sets on its own model. Only a
+// lens with a model of its own has somewhere to keep them: one without runs
+// on the challenger step's model, with that step's knobs.
+func (s *Store) SetLensParams(ctx context.Context, workflowID, lens string, p domain.ModelParams) error {
+	res, err := s.DB.ExecContext(ctx,
+		`UPDATE workflow_lens_providers SET params = ? WHERE workflow_id = ? AND lens = ?`,
+		p.JSON(), workflowID, lens)
+	if err != nil {
+		return fmt.Errorf("set lens params: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("the %s has no model of its own to set parameters on", lens)
+	}
+	return nil
+}
+
+// SetLensProvider sets the model a challenger lens runs on; "" puts it back
+// on the challenger step's model.
+func (s *Store) SetLensProvider(ctx context.Context, workflowID, lens, providerID string) error {
+	if providerID == "" {
+		_, err := s.DB.ExecContext(ctx, `DELETE FROM workflow_lens_providers WHERE workflow_id = ? AND lens = ?`, workflowID, lens)
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx,
+		`INSERT INTO workflow_lens_providers (workflow_id, lens, provider_id) VALUES (?, ?, ?)
+		 ON CONFLICT (workflow_id, lens) DO UPDATE SET provider_id = excluded.provider_id`,
+		workflowID, lens, providerID)
+	if err != nil {
+		return fmt.Errorf("set lens model: %w", err)
+	}
+	return nil
 }
 
 // SetWorkflowCoordination sets who coordinates a workflow's jobs and which

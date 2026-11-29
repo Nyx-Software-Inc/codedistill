@@ -75,3 +75,11 @@ func (s *Server) liveAgentRuns() []*domain.AgentRun { return nil }
 // validLenses: the community edition runs no fix jobs, so there are no
 // lenses to check.
 func validLenses([]string) string { return "" }
+
+// validLens: no challengers in the community edition.
+func validLens(string) bool { return false }
+
+// checkAgents: no agents in the community edition.
+func (s *Server) checkAgents(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"results": []any{}})
+}

@@ -14,6 +14,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import * as api from '../lib/api';
+  import { defaultsSummary } from '../lib/modelParams';
   import type { ModelProvider, ProbeResult, ProbeOutcome } from '../lib/api';
 
   // Models tab: PROVIDERS ONLY — the connections available to this install.
@@ -51,6 +52,9 @@
   let discovering = $state(false);
   let discoverError = $state('');
   let describedCtx = $state(0);
+  /** What the model said about itself at Discover, before it is saved. */
+  let describedCaps = $state<string[]>([]);
+  let describedDefaults = $state<Record<string, unknown>>({});
 
   const vendor = $derived(vendors.find((v) => v.id === vendorId));
 
@@ -152,6 +156,8 @@
         describedCtx = ctx;
         draft.context_tokens = ctx;
       }
+      describedCaps = r.described?.capabilities ?? [];
+      describedDefaults = (r.described as { defaults?: Record<string, unknown> } | undefined)?.defaults ?? {};
     } catch (e) {
       discoverError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -231,6 +237,8 @@
       api_key: '', context_tokens: p.context_tokens, is_local: p.is_local,
       connector: p.connector ?? 'auto',
     };
+    describedCaps = p.described?.capabilities ?? [];
+    describedDefaults = p.described?.defaults ?? {};
   }
 
   async function save() {
@@ -519,6 +527,20 @@
             </p>
           {/if}
         </div>
+
+        <!-- What the model said about itself (docs/design/model-parameters.md).
+             Read-only: the knobs a role sets live on the role, in Settings →
+             Workflows, and are drawn from this. -->
+        {#if describedCaps.length || Object.keys(describedDefaults).length}
+          <p class="said">
+            <strong>{draft.model || 'This model'} says:</strong>
+            {#if describedCaps.length}it can {describedCaps.join(', ')}.{/if}
+            {#if Object.keys(describedDefaults).length}By default it runs at {defaultsSummary(describedDefaults)}.{/if}
+            A role may change any of that in Settings → Workflows.
+          </p>
+        {:else if draft.model}
+          <p class="said muted">Save or Discover to ask the model what it can do and how it runs by default. A vendor that does not say leaves roles with the protocol's settings and no claimed defaults.</p>
+        {/if}
       {/if}
 
       <div class="editactions">
@@ -576,6 +598,11 @@
             {p.context_tokens.toLocaleString()} token window
             {#if p.has_api_key}· key set{/if}
           </div>
+          {#if p.described?.capabilities?.length || Object.keys(p.described?.defaults ?? {}).length}
+            <div class="meta said">
+              says it can {p.described.capabilities?.join(', ') || 'generate'}{#if Object.keys(p.described.defaults ?? {}).length}; runs at {defaultsSummary(p.described.defaults)} by default{/if}
+            </div>
+          {/if}
 
           {#if testing[p.id]}
             <p class="probe partial">
@@ -651,6 +678,8 @@
   @media (max-width: 720px) {
       .grid { grid-template-columns: 1fr; }
   }
+  .said { margin: 0.2rem 0 0; font-size: 0.78rem; color: var(--text-dim); }
+  .said strong { color: var(--text); font-weight: 600; }
   .connector {
     border: 1px solid var(--border); border-radius: 6px; margin: 0 0 0.7rem;
     padding: 0.5rem 0.75rem; display: flex; flex-direction: column; gap: 0.4rem;

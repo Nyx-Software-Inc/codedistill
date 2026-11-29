@@ -352,3 +352,83 @@ func TestRunReportsUsageEachTurn(t *testing.T) {
 		t.Fatalf("final usage = %+v", res.Usage)
 	}
 }
+
+// refusingRemote rejects every call to record_verdicts the same way, as the
+// tool did when it could not read a list sent as a list.
+type refusingRemote struct{ calls int }
+
+func (r *refusingRemote) Tools() []ollama.ToolSpec {
+	return []ollama.ToolSpec{{Name: "record_verdicts", Schema: obj(map[string]any{})}}
+}
+func (r *refusingRemote) Call(_ context.Context, _ string, _ json.RawMessage) (string, bool, error) {
+	r.calls++
+	return "verdicts must be a JSON array: unexpected end of JSON input", true, nil
+}
+
+// A model resending a call that fails the same way is stopped after a few
+// tries, however it rewords the call, not left to run to the step limit.
+func TestRunStopsWhenStuck(t *testing.T) {
+	var turns []ollama.ChatResponse
+	for i := 0; i < 40; i++ {
+		turns = append(turns, ollama.ChatResponse{ToolCalls: []ollama.ToolCall{
+			call(fmt.Sprintf("v%d", i), "record_verdicts", fmt.Sprintf(`{"verdicts":[{"claim_id":"c%d"}]}`, i%3))}})
+	}
+	r := &refusingRemote{}
+	var log strings.Builder
+	res, err := Run(context.Background(), Config{Dir: checkout(t), Brief: "rule", Model: &script{turns: turns}, Remote: r, Log: &log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stopped != "stuck" || r.calls != StuckAfter || res.Turns != StuckAfter {
+		t.Fatalf("stopped %q after %d calls, %d turns", res.Stopped, r.calls, res.Turns)
+	}
+	if !strings.Contains(log.String(), "record_verdicts failed the same way 5 times in a row: verdicts must be a JSON array") {
+		t.Errorf("log: %s", log.String())
+	}
+}
+
+// A failure that is fixed resets the count: a model learning from its
+// errors is not stuck.
+func TestRunNotStuckWhenItRecovers(t *testing.T) {
+	m := &script{turns: []ollama.ChatResponse{
+		{ToolCalls: []ollama.ToolCall{call("a", "read_file", `{"path":"nope.go"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("b", "read_file", `{"path":"nope.go"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("c", "read_file", `{"path":"hash.go"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("d", "read_file", `{"path":"nope.go"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("e", "read_file", `{"path":"nope.go"}`)}},
+		{Text: "done"},
+	}}
+	res, err := Run(context.Background(), Config{Dir: checkout(t), Brief: "read", Model: m})
+	if err != nil || res.Stopped != "done" {
+		t.Fatalf("stopped %q: %v", res.Stopped, err)
+	}
+}
+
+// The second time a call fails the same way, the model is told in plain
+// words that it resent the same call, and what to change.
+func TestRunSaysWhatToChangeOnARepeatedFailure(t *testing.T) {
+	dir := checkout(t)
+	m := &script{turns: []ollama.ChatResponse{
+		{ToolCalls: []ollama.ToolCall{call("a", "run", `{"command":"exit 3"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("b", "run", `{"command":"exit 3"}`)}},
+		{ToolCalls: []ollama.ToolCall{call("c", "run", `{"command":"true"}`)}},
+		{Text: "Done."},
+	}}
+	res, err := Run(context.Background(), Config{Dir: dir, Brief: "b", Model: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Turns != 4 || res.Stopped != "done" {
+		t.Fatalf("result = %+v", res)
+	}
+	// After the first failure: just the tool result. After the second: the
+	// tool result, then the message.
+	first := m.seen[1].Messages[len(m.seen[1].Messages)-1]
+	if first.Role != "tool" {
+		t.Fatalf("after one failure the last message is %q; want the tool result alone", first.Role)
+	}
+	second := m.seen[2].Messages[len(m.seen[2].Messages)-1]
+	if second.Role != "user" || !strings.Contains(second.Text, "same arguments") || !strings.Contains(second.Text, "run") {
+		t.Fatalf("after the repeat: %+v", second)
+	}
+}

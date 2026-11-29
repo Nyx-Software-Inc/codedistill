@@ -109,6 +109,37 @@
     }
   }
 
+  /** The last Check models: what loads, and what cannot run and why. */
+  let checks = $state<api.AgentCheck[] | null>(null);
+  let checking = $state(false);
+  async function checkModels() {
+    checking = true;
+    checks = null;
+    try {
+      checks = (await api.checkAgents()).results;
+      error = '';
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      checking = false;
+    }
+  }
+
+  /** The check's results, one entry per model, with the roles that use it. */
+  function byModel(cs: api.AgentCheck[]) {
+    const out: { model: string; roles: string[]; problem?: string; checked: boolean; onlyReplaceable: boolean }[] = [];
+    for (const c of cs) {
+      let g = out.find((x) => x.model === c.model);
+      if (!g) {
+        g = { model: c.model, roles: [], problem: c.problem, checked: c.checked, onlyReplaceable: true };
+        out.push(g);
+      }
+      g.roles.push(c.role);
+      g.onlyReplaceable &&= !!c.replaceable;
+    }
+    return out;
+  }
+
   function runsOn(r: AgentsStatus['roles'][number]): string {
     const how = r.runs_on === 'claude-code' ? 'Claude Code' : r.runs_on === 'built-in' ? "CodeDistill's agent" : r.runs_on;
     return r.model ? `${how} · ${r.model}` : `${how} · its default model`;
@@ -153,9 +184,13 @@
     </table>
 
     <h4>Fix scanner findings</h4>
+    <p class="help">
+      Choose each role's model in <b>Workflows</b> (each challenger can have its own), after adding the
+      models in <b>Models</b>. This shows what each role will run on.
+    </p>
     <table>
       <tbody>
-        {#each st.roles as r (r.worker_type)}
+        {#each st.roles as r (r.worker_type + (r.lens ?? ""))}
           <tr>
             <td class="what">{r.role[0].toUpperCase() + r.role.slice(1)}</td>
             {#if r.unavailable}
@@ -169,6 +204,35 @@
     </table>
     {#if st.roles.some((r) => r.unavailable)}
       <p class="help">A job will not start while a role it needs cannot run.</p>
+    {/if}
+    <!-- A local model can only tell whether it fits by being loaded: the
+         check does that, with the context its agent will use, as a job does
+         before it starts. -->
+    <div class="acts">
+      <button class="btn" onclick={checkModels} disabled={checking}>{checking ? 'Loading each model…' : 'Check models'}</button>
+      <span class="help">Loads each local model the way a job will, to find one that cannot run here before a job spends anything on it.</span>
+    </div>
+    {#if checks}
+      <!-- One row per model: several roles usually share one, and its
+           problem is the same for each. -->
+      <table class="checks">
+        <tbody>
+          {#each byModel(checks) as g (g.model)}
+            <tr>
+              <td class="what">{g.model}</td>
+              <td>
+                <div class="dim">{g.roles.join(', ')}</div>
+                {#if g.problem}
+                  <div class="bad">Cannot run: {g.problem}</div>
+                  {#if g.onlyReplaceable}<div class="dim">The built-in rules decide in its place until it can.</div>{/if}
+                {:else if g.checked}<span class="state ok">Loads</span>
+                {:else}<span class="dim">Not a local model: checked when a job starts</span>{/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      {#if checks.length === 0}<p class="help">No role has a model chosen: every role runs on Claude Code.</p>{/if}
     {/if}
 
     {#if slots}
@@ -238,6 +302,9 @@
   .state.warn { color: var(--warn, #e0a030); border-color: var(--warn, #e0a030); }
   .state.off { color: var(--text-dim); }
   .acts { display: flex; align-items: center; gap: 1rem; }
+  .btn { border: 1px solid var(--p-3a3a3a); background: var(--p-2a2a2a); color: var(--p-e0e0e0);
+         border-radius: 4px; padding: 0.25rem 0.7rem; font: inherit; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+  .btn:disabled { opacity: 0.6; cursor: default; }
   .field { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; }
   .field input {
     width: 5rem; background: var(--p-1e1e1e); color: var(--text);

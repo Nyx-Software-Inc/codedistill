@@ -24,6 +24,8 @@
   import type { ChangesetPick } from './components/ChangesetPicker.svelte';
   import Drawer from './components/Drawer.svelte';
   import JobMonitor from './components/JobMonitor.svelte';
+  import JobSubmit from './components/JobSubmit.svelte';
+  import ProposalReview from './components/ProposalReview.svelte';
   import NeedsReviewPanel from './components/NeedsReviewPanel.svelte';
   import ChangesetPane from './components/ChangesetPane.svelte';
   import DialogHost from './components/DialogHost.svelte';
@@ -54,6 +56,10 @@
   let tick = $state(0);
   let filesTick = $state(0);
   let jobsReload = $state(0);
+  // The Jobs pane's own dialogs open here, in this window. Asked of the main
+  // window they opened there, behind this one whenever the two overlap.
+  let submitOpen = $state(false);
+  let reviewJobId = $state<string | null>(null);
   /** A pane's tab from another window is over this one. */
   let dropping = $state(false);
 
@@ -86,8 +92,16 @@
   // sampled; on Wayland it never changes from what the window was told, which
   // is harmless (the desktop places the window regardless).
   let lastBounds = '';
+  // Until the window has taken its saved size, it reports nothing: it opens at
+  // the browser's launch size, and reporting that would overwrite the size it
+  // is about to take. After that, a size is reported only once the person
+  // resizes it; a window the desktop would not resize keeps the saved size.
+  let restoring = true;
+  let personSized = false;
   function reportBounds() {
-    const b = { w: innerWidth, h: innerHeight, x: screenX, y: screenY };
+    if (restoring) return;
+    const sized = personSized || !(w > 0 && h > 0);
+    const b = { w: sized ? innerWidth : w, h: sized ? innerHeight : h, x: screenX, y: screenY };
     const k = JSON.stringify(b);
     if (k === lastBounds) return;
     lastBounds = k;
@@ -101,9 +115,34 @@
     void initUiPrefs();
 
     // The size this window was meant to open at. The desktop app's Chrome
-    // opens every window at its launch size, so the window corrects itself.
-    if (w > 0 && h > 0 && (Math.abs(innerWidth - w) > 8 || Math.abs(innerHeight - h) > 8)) {
-      try { window.resizeBy(w - innerWidth, h - innerHeight); } catch { /* not ours to size */ }
+    // opens every window at its launch size, so the window corrects itself:
+    // once the desktop has shown it (on Wayland a resize asked for before
+    // then is lost), and again until it takes, for a few seconds.
+    const off = () => Math.abs(innerWidth - w) > 8 || Math.abs(innerHeight - h) > 8;
+    const sizeTries = [0, 150, 400, 900, 1800, 3000];
+    const sizeTimers = sizeTries.map((ms, i) => setTimeout(() => {
+      if (w > 0 && h > 0 && off()) {
+        try { window.resizeBy(w - innerWidth, h - innerHeight); } catch { /* not ours to size */ }
+      }
+      if (i === sizeTries.length - 1 || !(w > 0 && h > 0) || !off()) {
+        // Done: let the resize the last try caused settle before listening.
+        setTimeout(() => { restoring = false; }, 400);
+        for (const t of sizeTimers.slice(i + 1)) clearTimeout(t);
+      }
+    }, ms));
+
+    // A new build takes over while this window is open: the main window
+    // reloads onto it, and so must this one. It opened from the old build's
+    // cache a moment before the update landed, and would otherwise keep
+    // showing the old pane until it was closed and popped out again.
+    if ('serviceWorker' in navigator) {
+      const hadController = !!navigator.serviceWorker.controller;
+      let reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || reloading) return;
+        reloading = true;
+        location.reload();
+      });
     }
 
     let closing: ReturnType<typeof setTimeout> | undefined;
@@ -157,6 +196,8 @@
 
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const onResize = () => {
+      if (restoring) return; // the window taking its saved size, not the person
+      personSized = true;
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(reportBounds, 300);
     };
@@ -173,6 +214,7 @@
       sse.close();
       window.removeEventListener('resize', onResize);
       clearInterval(moveTimer);
+      for (const t of sizeTimers) clearTimeout(t);
       window.removeEventListener('pagehide', bye);
     };
   });
@@ -262,8 +304,8 @@
       <JobMonitor
         {projectId}
         reloadKey={jobsReload}
-        onNewJob={() => call({ fn: 'newJob' })}
-        onReview={(rid) => call({ fn: 'reviewJob', jobId: rid })}
+        onNewJob={() => (submitOpen = true)}
+        onReview={(rid) => (reviewJobId = rid)}
         onOpenItem={(ot, oid) => call({ fn: 'openItem', ownerType: ot, ownerId: oid })}
       />
     {:else if pane === 'inbox'}
@@ -288,6 +330,21 @@
     {/if}
   </div>
 </main>
+{#if pane === 'jobs' && projectId}
+  <JobSubmit
+    {projectId}
+    open={submitOpen}
+    onClose={() => (submitOpen = false)}
+    onSubmitted={() => { jobsReload += 1; call({ fn: 'changed' }); }}
+  />
+  <ProposalReview
+    jobId={reviewJobId}
+    {projectId}
+    onClose={() => (reviewJobId = null)}
+    onApplied={() => { jobsReload += 1; call({ fn: 'changed' }); }}
+  />
+{/if}
+
 <DialogHost />
 
 <style>

@@ -58,12 +58,21 @@ type Config struct {
 
 	StepLimit     int // model turns; 0: DefaultStepLimit
 	ContextTokens int // the model's context size; 0: assume 128k
+	// FinalTool is the tool the role's brief requires at the end
+	// (record_verdicts for a challenger, record_claims for the Remediator).
+	// A model that stops without having called it successfully is told so
+	// and asked to call it, rather than taken at its word that it is done:
+	// a run that ends without it has produced nothing the Conductor can use.
+	FinalTool string
 	// OnTool is told of each tool call as it starts (progress notes).
 	OnTool func(name string, args json.RawMessage)
 	// OnTurn is told the run's totals after each model turn (live token
 	// counts in the job card).
 	OnTurn func(turns int, usage ollama.ChatUsage)
-	Log    io.Writer // the run's log; nil: discarded
+	// OnToolResult is told how each tool call came out, so failures reach
+	// the job card while the run goes on, not only the model.
+	OnToolResult func(name string, failed bool, out string)
+	Log          io.Writer // the run's log; nil: discarded
 }
 
 // Result is how a run ended and what it cost.
@@ -72,7 +81,7 @@ type Result struct {
 	Usage     ollama.ChatUsage
 	ToolCalls map[string]int
 	Text      string // the model's last words
-	Stopped   string // "done" | "step limit" | "cancelled"
+	Stopped   string // "done" | "step limit" | "stuck" | "cancelled"
 }
 
 // systemPrompt frames every run; the role's own instructions are the brief.
@@ -87,11 +96,39 @@ Do not push, switch branches, rewrite history or change git configuration. Do no
 When the task is done, and you have recorded what the task asks you to record with CodeDistill's tools, stop calling tools and reply with a short summary of what you did.`
 
 // nudge is said when a model stops calling tools right after one failed.
-const nudge = "Your last tool call failed and you have not made another. If the task is finished, reply with your summary. If it is not, continue now by calling a tool; do not only describe what you will do."
+// finalNudge is what a model hears when it stops without the call its brief
+// requires at the end. A small model answering with nothing at all — no
+// words, no call — is the common case (qwen3:8b, 2026-11-26: six turns of
+// reading, then an empty reply, and no verdict).
+func finalNudge(tool string) string {
+	return "You stopped without calling " + tool + ", which your brief requires at the end; nothing is recorded without it. Call " + tool + " now with what you found. If you still have checking to do first, carry on with the tools."
+}
+
+// repeatNudge is what a model hears the second time one call fails the same
+// way: it resent the same arguments and got the same answer. The error is
+// repeated to it in plain words, as the thing to change, because a small
+// model that has stopped reading tool results will resend the identical
+// call until the stuck rule ends the run (qwen3:8b, 2026-11-26: verdict
+// "note", five times, byte for byte).
+func repeatNudge(tool, why string) string {
+	return "You called " + tool + " again with the same arguments and got the same error. Do not send it again unchanged. The error says what to change: " + why + ". Change that one thing and call " + tool + " again."
+}
+
+// emptyNudge is for a reply with nothing in it, when no particular tool is
+// required: the model has not said what it concluded.
+const emptyNudge = "You replied with nothing: no words and no tool call. If the task is finished, reply with your summary. If it is not, continue now by calling a tool."
+
+const nudge = "Your last tool call failed and you have not made another, so nothing from it was recorded. Read the error: it says what was wrong with the call. Fix the call and send it again now. Reply with a summary only if that call was not needed to finish the task; do not only describe what you will do."
 
 // maxNudges bounds how often one run is nudged, so a model that has truly
 // finished is not kept going.
 const maxNudges = 3
+
+// StuckAfter is how many times in a row one tool may fail the same way
+// before the run stops. A model that has not understood an error retries it,
+// rewording its arguments each time, until the step limit: a local model once
+// spent 49 turns resending a verdict a tool could not read.
+const StuckAfter = 5
 
 // Run runs the loop to its end.
 func Run(ctx context.Context, cfg Config) (*Result, error) {
@@ -121,6 +158,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	res := &Result{ToolCalls: map[string]int{}}
 	msgs := []ollama.ChatMessage{{Role: "user", Text: cfg.Brief}}
 	lastFailed, nudges := false, 0
+	finalDone := cfg.FinalTool == ""
+	// The last failure, as tool and error, and how many times in a row it
+	// came back.
+	failSig, failRun := "", 0
 	for {
 		if ctx.Err() != nil {
 			res.Stopped = "cancelled"
@@ -163,6 +204,21 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				msgs = append(msgs, ollama.ChatMessage{Role: "user", Text: nudge})
 				continue
 			}
+			// One that stops without the call its brief requires at the
+			// end has produced nothing usable: say which call, and ask.
+			if !finalDone && nudges < maxNudges {
+				nudges++
+				fmt.Fprintf(log, "[built-in] stopped without calling %s; asking for it\n", cfg.FinalTool)
+				msgs = append(msgs, ollama.ChatMessage{Role: "user", Text: finalNudge(cfg.FinalTool)})
+				continue
+			}
+			// One that says nothing at all has not concluded: ask once.
+			if strings.TrimSpace(resp.Text) == "" && nudges < maxNudges {
+				nudges++
+				fmt.Fprintf(log, "[built-in] an empty reply; asking whether it is done\n")
+				msgs = append(msgs, ollama.ChatMessage{Role: "user", Text: emptyNudge})
+				continue
+			}
 			res.Stopped = "done"
 			return res, nil
 		}
@@ -190,13 +246,37 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 				out, isErr = fmt.Sprintf("there is no tool called %q", tc.Name), true
 			}
 			out = capOutput(out)
+			if cfg.OnToolResult != nil {
+				cfg.OnToolResult(tc.Name, isErr, out)
+			}
 			if isErr {
 				fmt.Fprintf(log, "    error: %s\n", clip(out, 300))
+				if sig := tc.Name + "\x00" + out; sig == failSig {
+					failRun++
+				} else {
+					failSig, failRun = sig, 1
+				}
+			} else {
+				failSig, failRun = "", 0
+				if tc.Name == cfg.FinalTool {
+					finalDone = true
+				}
 			}
 			results = append(results, ollama.ToolResult{CallID: tc.ID, Name: tc.Name, Content: out, IsError: isErr})
 			lastFailed = lastFailed || isErr
 		}
 		msgs = append(msgs, ollama.ChatMessage{Role: "tool", ToolResults: results})
+		if failRun == 2 {
+			name, why, _ := strings.Cut(failSig, "\x00")
+			fmt.Fprintf(log, "[built-in] %s failed the same way twice; saying what to change\n", name)
+			msgs = append(msgs, ollama.ChatMessage{Role: "user", Text: repeatNudge(name, clip(why, 300))})
+		}
+		if failRun >= StuckAfter {
+			name, why, _ := strings.Cut(failSig, "\x00")
+			res.Stopped = "stuck"
+			fmt.Fprintf(log, "[built-in] stopped: %s failed the same way %d times in a row: %s\n", name, failRun, clip(why, 300))
+			return res, nil
+		}
 	}
 }
 

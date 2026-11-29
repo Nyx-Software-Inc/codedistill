@@ -1728,6 +1728,37 @@ export const migrateMcpExport = (itemType: McpItemType) =>
  *  'ollama' | 'openai' | 'anthropic' | 'gemini'. */
 export type ModelProtocol = string;
 
+/** The knobs a role set on its model, by knob key (docs/design/model-parameters.md).
+ *  Only what the role set; an empty object is the model's own defaults. */
+export type ModelParams = Record<string, unknown>;
+
+/** One setting a model takes, as its protocol publishes it and the model's
+ *  own description filters it. The form is generated from these. */
+export interface Knob {
+  key: string;
+  label: string;
+  help?: string;
+  type: 'bool' | 'number' | 'int' | 'enum' | 'text';
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: string[];
+  /** The capability the model had to report for this knob to be offered. */
+  needs?: string;
+  /** The model's own default when it stated one, else the vendor's documented
+   *  default, else absent. default_source says which: 'model' | 'vendor'. */
+  default?: unknown;
+  default_source?: 'model' | 'vendor' | '';
+}
+
+/** What a model said about itself when asked. Read-only. */
+export interface ModelDescription {
+  capabilities?: string[];
+  defaults?: Record<string, unknown>;
+  source?: string;
+  described_at?: string;
+}
+
 export interface ModelProvider {
   id: string;
   name: string;
@@ -1736,6 +1767,10 @@ export interface ModelProvider {
   model: string;
   has_api_key: boolean;
   context_tokens: number;
+  /** What the model said about itself: capabilities and its own defaults. */
+  described: ModelDescription;
+  /** The knobs a role on this model may set; generated, never stored. */
+  knobs?: Knob[];
   is_local: boolean;
   enabled: boolean;
   last_ok_at?: string;
@@ -1795,10 +1830,14 @@ export interface AgentsStatus {
   step_limit?: number;
   roles: {
     worker_type: string;
+    /** A challenger's lens: each challenger is its own row. */
+    lens?: string;
     role: string;
     /** 'claude-code' | 'built-in' | a custom program's name. */
     runs_on: string;
     model?: string;
+    /** The knobs the role set on its model. */
+    params?: ModelParams;
     /** Why nothing can run this role; a job will not start until it is fixed. */
     unavailable?: string;
   }[];
@@ -1893,7 +1932,9 @@ export interface Job {
   position?: number;
   /** Who stopped it: a person, the queue (to make room for an Immediate job)
    *  or a restart. The last two resume on their own. */
-  paused_by?: 'person' | 'queue' | 'restart';
+  paused_by?: 'person' | 'queue' | 'restart' | 'problem' | 'limit';
+  /** When a job paused on a provider's usage limit goes back in line on its own. */
+  resume_at?: string;
   /** Paused or interrupted, and able to carry on where it stopped. */
   can_resume?: boolean;
   scope_kind?: string;
@@ -1976,7 +2017,7 @@ export interface FixCheck { name: string; pass: boolean; na?: boolean; detail: s
  *  numbers are absent, not zero. */
 export interface AgentRun {
   id: string; role: string; lens?: string; phase: string; round: number;
-  agent: string; model?: string; outcome: string;
+  agent: string; model?: string; params?: ModelParams; outcome: string;
   duration_ms: number; turns?: number; tokens_in?: number; tokens_out?: number;
   cache_read?: number; cache_write?: number;
 }
@@ -1997,6 +2038,8 @@ export interface FixJobItem {
   /** The item's journal: what the Coordinator, the Arbiter or the built-in
    *  rules decided, and why (docs/design/coordinator-agent.md). */
   decisions?: JobDecision[];
+  /** Failed tool calls of the runs still going, by run id. */
+  failures?: Record<string, { failed: number; in_a_row: number; last?: string }>;
 }
 
 export interface JobDecision {
@@ -2049,6 +2092,8 @@ export interface WorkflowStep {
   label?: string;
   needs_context?: number;
   provider_id?: string;
+  /** The knobs this step set on its model: only what it set. */
+  params: ModelParams;
   provider_name?: string;
   provider_local?: boolean;
   context_tokens?: number;
@@ -2073,6 +2118,12 @@ export interface Workflow {
   /** Challenger lenses that review each change. The Security Exploiter
    *  reviews every change besides, and is never listed. */
   lenses: string[];
+  /** The model each challenger runs on when it is not the challenger step's,
+   *  by lens ('security' is the Security Exploiter). */
+  lens_providers: Record<string, string>;
+  /** The knobs a challenger set on its own model, by lens; only for a lens
+   *  in lens_providers. */
+  lens_params: Record<string, ModelParams>;
   enabled: boolean;
   steps: WorkflowStep[];
   /** What the submission dialog asks for. Declared as data, so a workflow
@@ -2163,7 +2214,7 @@ export interface JobsAnalytics {
     total: TokenCounts;
     /** Agent runs still going on, counted at what they have used so far. */
     live_runs: number;
-    by_job: (TokenCounts & { job_id: string; label: string; project: string; type: string })[];
+    by_job: (TokenCounts & { job_id: string; label: string; project: string; type: string; status: string; started_at: string })[];
     by_role: (TokenCounts & { role: string; lens?: string })[];
     by_model: (TokenCounts & { model: string })[];
   };
@@ -2200,6 +2251,33 @@ export const exitApp = () => req<{ status: string }>('POST', '/app/exit');
 export const resumeJob = (jobId: string) => req<QueuePlace>('POST', `/jobs/${jobId}/resume`);
 export const setJobPriority = (jobId: string, priority: JobPriority) =>
   req<QueuePlace>('PUT', `/jobs/${jobId}/priority`, { priority });
+/** The model one challenger runs on; '' puts it back on the challengers' model. */
+/** Returns the knobs dropped because the new model does not take them. */
+export const setLensProvider = (workflowId: string, lens: string, providerId: string) =>
+  req<{ dropped: string[] }>('PUT', `/workflows/${workflowId}/lenses/${lens}/provider`, { provider_id: providerId });
+
+/** The knobs a challenger sets on its own model. The lens must have a model
+ *  of its own; {} clears them. */
+export const setLensParams = (workflowId: string, lens: string, params: ModelParams) =>
+  req<void>('PUT', `/workflows/${workflowId}/lenses/${lens}/params`, params);
+
+/** The knobs a step sets on its model. {} clears them. */
+export const setStepParams = (workflowId: string, ordinal: number, params: ModelParams) =>
+  req<void>('PUT', `/workflows/${workflowId}/steps/${ordinal}/params`, params);
+
+/** Loads every role's local model, as a job does before it starts. */
+export interface AgentCheck {
+  role: string;
+  model: string;
+  /** False: not a local model, so there is nothing to load. */
+  checked: boolean;
+  problem?: string;
+  /** The built-in rules stand in when it cannot run. */
+  replaceable?: boolean;
+}
+export const checkAgents = (projectId?: string) =>
+  req<{ results: AgentCheck[] }>('POST', `/agents/check${projectId ? `?project_id=${projectId}` : ''}`);
+
 export const setCoordination = (workflowId: string, coordinator: 'agent' | 'rules', lenses: string[]) =>
   req<void>('PUT', `/workflows/${workflowId}/coordination`, { coordinator, lenses });
 
@@ -2211,8 +2289,9 @@ export const LENSES: { id: string; name: string; question: string }[] = [
   { id: 'design', name: 'Design', question: 'Is it bigger than the problem, or missing something it should reuse?' },
 ];
 
+/** Returns the knobs dropped because the new model does not take them. */
 export const setStepProvider = (workflowId: string, ordinal: number, providerId: string) =>
-  req<void>('PUT', `/workflows/${workflowId}/steps/${ordinal}/provider`, {
+  req<{ dropped: string[] }>('PUT', `/workflows/${workflowId}/steps/${ordinal}/provider`, {
     provider_id: providerId,
   });
 

@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"codedistill/internal/domain"
 )
 
 var chatConversation = ChatRequest{
@@ -243,5 +245,90 @@ func TestGeminiSchemaDropsWhatGeminiRejects(t *testing.T) {
 	got := js(geminiSchema(in))
 	if got != `{"properties":{"default":{"type":"string"},"list":{"items":{"type":"object"},"type":"array"}},"type":"object"}` {
 		t.Fatalf("schema = %s", got)
+	}
+}
+
+// The knobs a role set go on Ollama's wire by their own names
+// (docs/design/model-parameters.md): think at the top level, the rest in
+// options under the context window, which is its own setting and wins.
+func TestChatOllamaCarriesTheRolesKnobs(t *testing.T) {
+	srv, _, body := chatServer(t, `{"message":{"role":"assistant","content":"ok"},"done_reason":"stop"}`)
+	c := New(WithEndpoint(srv.URL), WithModel("qwen3:8b"), WithProtocol(ProtocolOllama), WithContextTokens(16384),
+		WithParams(domain.ModelParams{"think": false, "temperature": 0.3, "num_predict": 1024.0, "top_p": 0.9, "num_ctx": 1.0}))
+	if _, err := c.Chat(context.Background(), chatConversation); err != nil {
+		t.Fatal(err)
+	}
+	b := *body
+	if b["think"] != false {
+		t.Errorf("think = %v; the role turned it off", b["think"])
+	}
+	opts := js(b["options"])
+	for _, want := range []string{`"temperature":0.3`, `"num_predict":1024`, `"top_p":0.9`, `"num_ctx":16384`} {
+		if !strings.Contains(opts, want) {
+			t.Errorf("options %s lack %s", opts, want)
+		}
+	}
+	if strings.Contains(opts, `"think"`) {
+		t.Errorf("think leaked into options: %s", opts)
+	}
+}
+
+// With nothing set, the model's own defaults stand: no think field, no
+// temperature, no cap. (The JSON generation paths keep temperature 0; that is
+// theirs, not the agent loop's.)
+func TestChatOllamaWithoutKnobsLeavesTheModelAlone(t *testing.T) {
+	srv, _, body := chatServer(t, `{"message":{"role":"assistant","content":"ok"},"done_reason":"stop"}`)
+	c := New(WithEndpoint(srv.URL), WithModel("qwen3:8b"), WithProtocol(ProtocolOllama), WithContextTokens(8192))
+	if _, err := c.Chat(context.Background(), chatConversation); err != nil {
+		t.Fatal(err)
+	}
+	b := *body
+	if _, has := b["think"]; has {
+		t.Errorf("think sent with no opinion: %v", b["think"])
+	}
+	if opts := js(b["options"]); strings.Contains(opts, "temperature") || !strings.Contains(opts, `"num_ctx":8192`) {
+		t.Errorf("options = %s", opts)
+	}
+}
+
+// One thinking knob, each vendor's wire (docs/design/model-parameters.md).
+func TestThinkKnobOnEachWire(t *testing.T) {
+	anth := `{"id":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	srv, _, body := chatServer(t, anth)
+	c := New(WithEndpoint(srv.URL), WithModel("claude"), WithProtocol(ProtocolAnthropic), WithAPIKey("k"),
+		WithParams(domain.ModelParams{"think": true, "thinking_budget": 8192.0, "temperature": 0.2}))
+	if _, err := c.Chat(context.Background(), chatConversation); err != nil {
+		t.Fatal(err)
+	}
+	b := *body
+	if th := js(b["thinking"]); !strings.Contains(th, `"budget_tokens":8192`) || !strings.Contains(th, `"enabled"`) {
+		t.Errorf("anthropic thinking = %s", th)
+	}
+	if _, has := b["temperature"]; has {
+		t.Error("anthropic: temperature sent alongside extended thinking, which the API refuses")
+	}
+	if mt, _ := b["max_tokens"].(float64); mt <= 8192 {
+		t.Errorf("anthropic: max_tokens %v must exceed the thinking budget", b["max_tokens"])
+	}
+
+	srv2, _, body2 := chatServer(t, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	c2 := New(WithEndpoint(srv2.URL), WithModel("o"), WithProtocol(ProtocolOpenAI), WithAPIKey("k"),
+		WithParams(domain.ModelParams{"think": false, "seed": 7.0}))
+	if _, err := c2.Chat(context.Background(), chatConversation); err != nil {
+		t.Fatal(err)
+	}
+	if (*body2)["reasoning_effort"] != "low" || (*body2)["seed"] != 7.0 {
+		t.Errorf("openai body = %v", *body2)
+	}
+
+	srv3, _, body3 := chatServer(t, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}`)
+	c3 := New(WithEndpoint(srv3.URL), WithModel("gemini"), WithProtocol(ProtocolGemini), WithAPIKey("k"),
+		WithParams(domain.ModelParams{"think": false, "top_p": 0.8}))
+	if _, err := c3.Chat(context.Background(), chatConversation); err != nil {
+		t.Fatal(err)
+	}
+	gen := js((*body3)["generationConfig"])
+	if !strings.Contains(gen, `"thinkingBudget":0`) || !strings.Contains(gen, `"topP":0.8`) {
+		t.Errorf("gemini generationConfig = %s", gen)
 	}
 }
