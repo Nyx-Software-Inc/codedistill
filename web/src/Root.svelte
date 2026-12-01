@@ -84,8 +84,14 @@
   <div class="gate">
     <form class="card" onsubmit={sendToken}>
       <h1>CodeDistill</h1>
-      <p>This server is reached over the network. Enter its access token, once, to use it from this browser.</p>
-      <p class="muted">The person who runs the server has it: the file <code>api-token</code> in CodeDistill's configuration folder on the server (<code>~/.config/codedistill/api-token</code> on Linux), or Settings › Server access when CodeDistill is opened on the server itself.</p>
+      <p>This copy of CodeDistill can be reached from other computers, so each browser is asked for its access token once.</p>
+      <p class="muted">The token is the contents of a file named <code>api-token</code> on the computer CodeDistill runs on. Open that file there, copy what it holds, and paste it below.</p>
+      <ul class="muted where">
+        <li>Mac: <code>~/Library/Application Support/codedistill/api-token</code></li>
+        <li>Linux: <code>~/.config/codedistill/api-token</code></li>
+        <li>Windows: <code>%AppData%\codedistill\api-token</code></li>
+      </ul>
+      <p class="muted">If someone else runs this server, ask them for it.</p>
       <input type="password" bind:value={token} placeholder="Access token" autocomplete="off" required />
       {#if error}<p class="err">{error}</p>{/if}
       <button class="primary" type="submit" disabled={busy || !token.trim()}>{busy ? 'Checking…' : 'Continue'}</button>
@@ -98,6 +104,9 @@
 {/if}
 
 <style>
+  .where { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.25rem; }
+  .where code { word-break: break-all; }
+
   .gate {
     height: 100%;
     display: flex;

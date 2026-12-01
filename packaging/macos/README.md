@@ -4,7 +4,7 @@ Releases ship one universal `CodeDistill-<version>-macos.dmg` that runs on
 Apple Silicon and Intel Macs. It is signed with the Nyx Software, Inc.
 Developer ID and notarized by Apple, so it opens without Gatekeeper
 warnings: mount the image, drag CodeDistill.app to Applications, double-click
-it. The server starts and the browser opens http://localhost:8080. Data lives
+it. The server starts and the browser opens http://127.0.0.1:8080. Data lives
 under `~/Library/Application Support/CodeDistill/`.
 
 ## How it is built

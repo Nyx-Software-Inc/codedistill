@@ -53,6 +53,10 @@ type meResponse struct {
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	uid := s.currentUser(r)
 	resp := meResponse{ID: uid, DisplayName: uid, MultiUser: s.auth != nil, Permissions: []string{}, Roles: []string{}}
+	if s.localCookie && s.auth == nil && !s.validToken(r) {
+		// This machine's own browser, without its cookie (see WithLocalCookie).
+		SetAuthCookie(w, s.TokenValue(), s.cookieSecure(r))
+	}
 	switch {
 	case s.auth != nil && !isAuthenticated(r.Context()) && !s.validToken(r) && denial(r.Context()) != "":
 		resp.Needs, resp.Message = "refused", denial(r.Context())

@@ -145,6 +145,10 @@ type Server struct {
 	// readAuth: reads need the token too, on a server reachable beyond this
 	// machine with no sign-in configured (WithReadAuth).
 	readAuth bool
+	// localCookie: this server listens on this machine only and has no
+	// sign-in, so its own browser is handed the token cookie without asking
+	// (WithLocalCookie).
+	localCookie bool
 	// criteriaJobs tracks in-flight "Draft with AI" acceptance-criteria runs by
 	// owner (type+id). The draft runs as a background job on context.Background
 	// so closing the modal / reloading / closing the tab can't cancel it; the
@@ -257,6 +261,18 @@ func (s *Server) SignInConfigured() bool { return s.auth != nil }
 // would show every project to anyone who can reach the port.
 func (s *Server) WithReadAuth(v bool) *Server {
 	s.readAuth = v
+	return s
+}
+
+// WithLocalCookie hands the token cookie to any browser that asks who it is
+// (GET /api/v1/me): for a server listening on this machine only, where
+// reaching the port already means being at the computer. The app's page
+// carries the same cookie, but a browser that has the page in its offline
+// cache never asks the server for it again, and the cookie itself lasts only
+// until the browser quits; after that every write was refused. Never set on a
+// server reachable from elsewhere: there the token is asked for, once.
+func (s *Server) WithLocalCookie(v bool) *Server {
+	s.localCookie = v
 	return s
 }
 

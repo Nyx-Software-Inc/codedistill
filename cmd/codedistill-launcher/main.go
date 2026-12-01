@@ -31,9 +31,13 @@ import (
 	"syscall"
 )
 
+// The server listens on this machine only. It listened on every interface
+// (":8080") until the server began protecting reads on any address that is not
+// local (v1.8.0): from then on the Mac app was "a server reached over the
+// network" to itself, and its own browser was asked for an access token.
 const (
-	addr = ":8080"
-	url  = "http://localhost:8080"
+	addr = "127.0.0.1:8080"
+	url  = "http://127.0.0.1:8080"
 )
 
 func main() {

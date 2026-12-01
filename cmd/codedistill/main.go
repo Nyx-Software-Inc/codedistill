@@ -970,7 +970,8 @@ func cmdServe(dbPath, model, endpoint, modelAPI, addr, appWindow string, ollamaA
 	}
 	// Beyond this machine, without sign-in, reads need the token as writes
 	// do: open reads would show every project to anyone who reaches the port.
-	apiSrv = apiSrv.WithAuthToken(apiToken, persistAPIToken).WithReadAuth(!isLocalBind(addr))
+	apiSrv = apiSrv.WithAuthToken(apiToken, persistAPIToken).WithReadAuth(!isLocalBind(addr)).
+		WithLocalCookie(apiToken != "" && isLocalBind(addr))
 	root.Handle("/api/v1/", apiSrv.Handler())
 	// MCP transport: mounted on EVERY install — "MCP read free" is the
 	// funnel hook, so any agent can pull intent. Write tools are registered

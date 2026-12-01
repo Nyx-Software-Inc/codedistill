@@ -52,20 +52,14 @@ if [ ${#arches[@]} -gt 1 ]; then
   done
 fi
 
-# ── 2. Icon from the 512px PNG, when the tools are here ───────────────────
-if [ -f CodeDistill-icon.png ] && command -v iconutil >/dev/null 2>&1; then
-  ICONSET="$DIST/mac/CodeDistill.iconset"
-  rm -rf "$ICONSET"; mkdir -p "$ICONSET"
-  for sz in 16 32 128 256 512; do
-    sips -z $sz $sz CodeDistill-icon.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-    [ $sz -lt 512 ] && sips -z $((sz*2)) $((sz*2)) CodeDistill-icon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/CodeDistill.icns"
-  rm -rf "$ICONSET"
-  # Register the icon in the plist (the staged plist has no icon key).
-  /usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string CodeDistill" "$APP/Contents/Info.plist"
-fi
+# ── 2. The icon must already be in the bundle ─────────────────────────────
+# build-dist.sh puts the committed packaging/macos/CodeDistill.icns there and
+# names it in Info.plist. Checked here because a bundle without one still
+# builds, signs and notarizes, and then shows as a grey box in the Dock.
+[ -s "$APP/Contents/Resources/CodeDistill.icns" ] \
+  || { echo "build-mac: $APP has no Contents/Resources/CodeDistill.icns: refusing to ship an app without an icon" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$APP/Contents/Info.plist" >/dev/null 2>&1 \
+  || { echo "build-mac: Info.plist names no CFBundleIconFile" >&2; exit 1; }
 
 # ── 3. (The volume holds only the app and the Applications shortcut. Setup
 #        guidance lives in the app's own first-run screen and the release notes.)
