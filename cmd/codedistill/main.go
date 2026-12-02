@@ -1046,7 +1046,23 @@ func cmdServe(dbPath, model, endpoint, modelAPI, addr, appWindow string, ollamaA
 	serveErr := make(chan error, 1)
 	go func() {
 		logger.Info("codedistill listening", "addr", addr, "model", model, "db", dbPath)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			serveErr <- err
+			close(serveErr)
+			return
+		}
+		// "This machine only" means both of its loopback addresses. A browser
+		// asked for localhost may try ::1 first; with only 127.0.0.1 bound,
+		// that reached nothing, or another program that had the port.
+		if twin := loopbackTwin(addr); twin != "" {
+			if l2, err := net.Listen("tcp", twin); err == nil {
+				go func() { _ = srv.Serve(l2) }()
+			} else {
+				logger.Info("not listening on the other loopback address", "addr", twin, "err", err)
+			}
+		}
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
 		close(serveErr)
@@ -1636,6 +1652,22 @@ func isLocalBind(addr string) bool {
 		return true
 	}
 	return false
+}
+
+// loopbackTwin is the other loopback address for a server bound to one of
+// them (127.0.0.1 and ::1, same port), or "" for any other address.
+func loopbackTwin(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	switch host {
+	case "127.0.0.1", "localhost":
+		return net.JoinHostPort("::1", port)
+	case "::1":
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return ""
 }
 
 // withAuthCookie sets the first-party HttpOnly auth cookie on responses
