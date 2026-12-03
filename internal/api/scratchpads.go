@@ -48,6 +48,11 @@ func (s *Server) listScratchpads(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []*domain.Scratchpad{}
 	}
+	// The interface asks for the caller's own order; nothing else does
+	// (scratchpad_order.go).
+	if r.URL.Query().Get("order") == "mine" {
+		list = orderScratchpads(list, s.padOrderFor(r, r.PathValue("pid")))
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

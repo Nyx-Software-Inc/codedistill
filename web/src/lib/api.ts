@@ -244,8 +244,10 @@ export const deleteProject = (id: string) =>
   req<void>('DELETE', `/projects/${id}`);
 
 // Scratchpads
+// In the caller's own order (Settings › project › Scratchpads). Only the
+// interface asks for that: agents and scripts get the order of creation.
 export const listScratchpads = (projectId: string) =>
-  req<Scratchpad[]>('GET', `/projects/${projectId}/scratchpads`);
+  req<Scratchpad[]>('GET', `/projects/${projectId}/scratchpads?order=mine`);
 export const createScratchpad = (
   projectId: string,
   body: { name: string; classification_mode?: ClassificationMode },

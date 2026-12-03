@@ -18,6 +18,7 @@
   import Modal from './Modal.svelte';
   import CustomFieldsAdmin from './CustomFieldsAdmin.svelte';
   import SkillsAdmin from './SkillsAdmin.svelte';
+  import ScratchpadOrder from './ScratchpadOrder.svelte';
 
   // Per-project settings modal — currently scoped to rich-canvas
   // blob policy (max upload size + MIME allowlist). Reads/writes via
@@ -102,6 +103,7 @@
     { id: 'verification', label: 'Verification' },
     { id: 'indexing', label: 'Indexing' },
     { id: 'items', label: 'Items' },
+    { id: 'scratchpads', label: 'Scratchpads' },
     { id: 'skills', label: 'Skills' },
     { id: 'trust', label: 'Trust' },
     { id: 'analysis', label: 'Analysis' },
@@ -741,6 +743,13 @@
           Edit values per item in its detail view.
         </p>
         <CustomFieldsAdmin projectId={project?.id ?? ''} />
+      </section>
+      {/if}
+
+      {#if activeTab === 'scratchpads' && project}
+      <section class="section">
+        <h3>Scratchpad order</h3>
+        <ScratchpadOrder projectId={project.id} />
       </section>
       {/if}
 

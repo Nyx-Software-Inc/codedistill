@@ -38,6 +38,9 @@
     canDelete?: (id: string) => boolean;
     // Shown in the trigger when no item is active.
     emptyLabel?: string;
+    // A quiet link under everything else in the panel ("Arrange…"), for
+    // something that is about the list and is not one of its entries.
+    footerLink?: { label: string; title?: string; onClick: () => void };
   };
   let {
     items,
@@ -49,6 +52,7 @@
     onDelete,
     canDelete = () => true,
     emptyLabel = '—',
+    footerLink,
   }: Props = $props();
 
   let open = $state(false);
@@ -276,6 +280,10 @@
           <button type="button" class="add" onclick={startCreate}>+ New {label}</button>
         {/if}
       </div>
+      {#if footerLink && !creating}
+        <button type="button" class="foot-link" title={footerLink.title}
+          onclick={() => { open = false; footerLink.onClick(); }}>{footerLink.label}</button>
+      {/if}
     </div>
   {/if}
 </div>
@@ -444,6 +452,13 @@
     text-align: left;
   }
   .add:hover { background: var(--p-1e3a52); color: var(--p-ffffff); border-style: solid; }
+  /* Below the list and its New button, never among the entries. */
+  .foot-link {
+    display: block; width: 100%; text-align: right; padding: 3px 8px 5px;
+    background: transparent; border: 0; cursor: pointer;
+    font-size: 10.5px; color: var(--p-777777);
+  }
+  .foot-link:hover { color: var(--p-99ccff); text-decoration: underline; }
   .ok, .ghost {
     border: 1px solid var(--p-2d5578);
     background: var(--p-1e3a52);

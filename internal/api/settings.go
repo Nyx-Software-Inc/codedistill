@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"codedistill/internal/domain"
+	"codedistill/internal/events"
 	"codedistill/internal/storage"
 	"codedistill/internal/throttle"
 )
@@ -190,6 +191,11 @@ func (s *Server) putUserSetting(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetUserSetting(r.Context(), st); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if strings.HasPrefix(key, padOrderKeyPrefix) {
+		// Every list of scratchpads this person has open reorders itself, in
+		// whichever window it is.
+		s.bus.Publish(events.ScratchpadsChanged)
 	}
 	writeJSON(w, http.StatusOK, settingResponse{Key: st.Key, Value: st.Value, UpdatedAt: st.UpdatedAt})
 }

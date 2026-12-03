@@ -58,6 +58,7 @@
   import { dock, dockItem, type DockedItem } from './lib/dock.svelte';
   import KbDetail from './components/KbDetail.svelte';
   import Picker from './components/Picker.svelte';
+  import ScratchpadOrder from './components/ScratchpadOrder.svelte';
   import Icon from './components/Icon.svelte';
   import ListsPanel from './components/ListsPanel.svelte';
   import SearchPanel from './components/SearchPanel.svelte';
@@ -157,6 +158,25 @@
   // 'default' scratchpad existed under another project, listItems('default')
   // would silently return that other project's items.
   let activeScratchpadId = $state<string>('');
+  /** The "Arrange…" dialog from the scratchpad picker: the same control as in
+   *  project settings, one click from where the order is seen. */
+  let arrangeOpen = $state(false);
+  /** The scratchpad a project was last on, per project, so opening a project
+   *  returns to where the person was working. The top of the list is the
+   *  fallback, and no longer the rule: the list's order is theirs to choose,
+   *  and choosing it should not move where they start. */
+  const lastPadKey = (projectId: string) => `ui.last_scratchpad.${projectId}`;
+  function rememberScratchpad(projectId: string, padId: string) {
+    if (projectId && padId) void api.setUserSetting(LOCAL_USER, lastPadKey(projectId), padId).catch(() => {});
+  }
+  async function lastScratchpad(projectId: string): Promise<string> {
+    try {
+      const st = await api.getUserSetting(LOCAL_USER, lastPadKey(projectId));
+      return typeof st?.value === 'string' ? st.value : '';
+    } catch {
+      return '';
+    }
+  }
   let items = $state<ScratchpadItem[]>([]);
 
   // Scratchpad-scoped derived data — fetched alongside items each refresh.
@@ -1511,7 +1531,8 @@
         padKb = [];
         padUseCases = [];
       } else if (!sps.find((s) => s.id === activeScratchpadId)) {
-        activeScratchpadId = sps[0].id;
+        const last = await lastScratchpad(activeProjectId);
+        activeScratchpadId = sps.find((s) => s.id === last)?.id ?? sps[0].id;
       }
       if (activeScratchpadId) {
         const scoped = await Promise.all([
@@ -1564,6 +1585,7 @@
   async function selectScratchpad(id: string) {
     if (id === activeScratchpadId) return;
     activeScratchpadId = id;
+    rememberScratchpad(activeProjectId, id);
     try {
       items = await api.listItems(id);
       const scoped = await Promise.all([
@@ -2005,6 +2027,9 @@
         onRename={pickerRenameScratchpad}
         onDelete={pickerDeleteScratchpad}
         canDelete={() => scratchpads.length > 1}
+        footerLink={activeProjectId && scratchpads.length > 1
+          ? { label: 'Arrange…', title: 'Choose the order you see scratchpads in', onClick: () => (arrangeOpen = true) }
+          : undefined}
       />
       <button class="palette-btn" onclick={() => runCommand('view.palette')} title="Command palette — find any command ({shortcutLabel(commandsById(['view.palette'])[0])})">
         <Icon name="search" size={12} /><span>{shortcutLabel(commandsById(['view.palette'])[0])}</span>
@@ -2427,6 +2452,10 @@
       jobsReload += 1;
     }}
   />
+
+  <Modal open={arrangeOpen} title="Arrange scratchpads" onClose={() => (arrangeOpen = false)} width="26rem">
+    {#if arrangeOpen && activeProjectId}<ScratchpadOrder projectId={activeProjectId} />{/if}
+  </Modal>
 
   <ProposalReview
     jobId={reviewJobId}
